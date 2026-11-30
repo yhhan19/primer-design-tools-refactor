@@ -2,6 +2,8 @@
 
 [Quick start](../README.md)
 
+[Two-sequence fraction-bound API](duplex-binding.md)
+
 ## Validation and repository layout
 
 After building, run the regression suites from Linux/WSL:

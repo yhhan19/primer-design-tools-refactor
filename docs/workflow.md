@@ -28,7 +28,7 @@ to analyze in the input directory.
 
 ```bash
 ./bin/dpro -i "$targets" -o "$out/landscape" \
-  --landscape-only --dimer-landscape-points 10
+  --dimer-landscape-only --dimer-landscape-points 10
 ```
 
 This generates candidate primers and optimizes affected-primer count separately
@@ -83,7 +83,7 @@ again. A trial must pass layout checks and improve the dimer performance to be a
 Use the **same input and design settings** as the landscape run. If using args
 files, use separate landscape and final presets.
 Loading the saved `landscape.args` unchanged would retain landscape-only mode.
-For a comparison without expansion, add `--no-expand-affected-pdrs` to a separate run.
+For a comparison without expansion, add `--no-pdr-expansion` to a separate run.
 
 Both output prefixes share `$out/.dpro-dimer-cache`, so unchanged interaction
 energies are reused. Expansion calculates missing interactions for new candidates.
@@ -108,20 +108,53 @@ Open **`$out/final.coverage.svg`** in a browser to inspect the panel actually
 selected. This SVG is generated automatically; no plotting command is needed.
 Orange primer outlines identify below-cutoff interactions.
 
-For a separate before/after view, generate the comparison when a trial exists:
+Generate a compact comparison of the initial and actual final panels:
 
 ```bash
-if [ -f "$out/final.expanded.coverage.svg" ] && [ -f "$out/final.expanded.bed" ]; then
-  python3 scripts/plot_pdr_expansion.py "$out/final" --no-links
-fi
+python3 scripts/plot_pdr_expansion.py "$out/final" --no-links
 ```
 
-Open **`$out/final.expansion-comparison.svg`** if generated. It compares **Before**
-with **Trial**, and its header states whether the trial was accepted. Gray dashed
-boxes show original PDRs, purple spans show expanded regions, and red primer
-marks identify affected primers. `--no-links` omits connection lines; omit that
-flag to retain them. If no trial was generated, use `final.coverage.svg` and the
-expansion audit instead.
+Open **`$out/final.expansion-comparison.svg`**. The default has just **Before**
+and **Final** tracks. Primer arrows use a fixed light grey-violet-ink scale for
+worst dimer ΔG with any other selected primer in the same pool: −2000 to −4000
+cal/mol, with darker shades for more negative energies, clamped outside that
+range. Gray means unavailable. Both panels share the same scale, independently
+of the cutoff. Hover for exact energies, pair-binding metrics and retained-round
+position/energy history. Rejected trials do not appear as retained improvements.
+
+Gray dashed boxes show initial PDRs; purple spans show added PDR regions in the
+final panel. Blue/green amplicons identify pools 1/2. Links, affected-primer stars
+and underlines are omitted. `--no-links` remains accepted for compatibility;
+`--final-only` is an explicit alias for the default compact view.
+
+To show intermediate primer movement while keeping only the two full panels:
+
+```bash
+python3 scripts/plot_pdr_expansion.py "$out/final" --trial-shifts \
+  -o "$out/final.primer-shifts.svg"
+```
+
+Small position bars between the panels show primer slots that moved or changed
+sequence during any trial. Hover for each trial's coordinates and start/end
+shifts in bases relative to its last accepted parent. Bars use the same dimer
+severity palette; hover identifies accepted or rejected trials. Hollow marks
+indicate retained positions when no trial was produced. Connection lines are
+omitted.
+This option requires the per-trial snapshots and is separate from `--all-rounds`.
+The ordinary primer tooltips also show retained coordinates after each round.
+
+To inspect every trial as a full panel instead:
+
+```bash
+python3 scripts/plot_pdr_expansion.py "$out/final" --all-rounds --no-links \
+  -o "$out/final.all-rounds.svg"
+```
+
+The full view reads `.expansion-rounds.tsv` without a fixed plotting limit.
+Rejected trials remain visible. Rounds with no trial show the retained primers
+and attempted windows, labeled as such. Each attempt is compared with its last
+accepted parent panel. The default compact view always uses the actual final
+panel, rather than a rejected trial.
 
 From WSL, open the output folder and then open the SVGs in your browser:
 
@@ -133,7 +166,7 @@ explorer.exe "$(wslpath -w "$out")"
 | --- | --- |
 | `landscape.landscape.svg` | Both pools across sampled cutoffs; inspect before choosing a cutoff |
 | `final.coverage.svg` | The actual final panel, whether expansion was accepted or not |
-| `final.expansion-comparison.svg` | Before versus trial; generated separately when a trial exists |
+| `final.expansion-comparison.svg` | Initial/final comparison with a compact round history |
 | `final.expansion.tsv` | Expansion status and candidate-generation audit |
 | `final.before-expansion.dimer-summary.tsv`, `final.dimer-summary.tsv` | Initial versus final counts at your chosen cutoff |
 | `landscape.args`, `final.args` | Effective settings for reproducibility |
@@ -159,7 +192,7 @@ The combined `.landscape.svg` shows both pools. Plotted counts are each cutoff's
 own-search result (`raw_affected_primers`); the TSV `affected_primers` column can
 include improvements from panels discovered at other cutoffs.
 
-`--landscape-only` skips main selection and selected-panel reports. It requires
+`--dimer-landscape-only` skips main selection and selected-panel reports. It requires
 landscape points, full-pipeline input, expansion disabled and no main-panel seed
 prefix. Expansion defaults off automatically in this mode; explicitly enabling
 it is an error. Landscape-only writes the combined SVG and per-pool tables,
@@ -170,20 +203,72 @@ per-pool plots and `.landscape.primers.tsv` witnesses.
 
 Expansion defaults on for full midpoint panel runs. It defaults off for fixed
 layout, PDR-only and landscape-only; explicit enablement there errors. Disable
-it with `--no-expand-affected-pdrs` or `expand_affected_pdrs = 0` in args.
+it with `--no-pdr-expansion` or `pdr_expansion = 0` in args.
 
-The single expansion pass grows affected windows subject to target boundaries
+With cutoff objectives, each pass targets primers below the cutoff. With
+`--dimer-objectives min-max`, each pass instead finds the worst selected interaction
+in each pool and targets both endpoint primer regions, including all exact ties.
+It expands those windows, reruns min-max with the previous panel as a warm start,
+and repeats from the accepted panel's new bottlenecks. The stochastic search
+finds a best-found panel; it does not prove a global optimum.
+
+Each expansion pass grows targeted windows subject to target boundaries
 and the alternating-pool layout. Original windows remain contained; unaffected
 windows stay fixed. New pairs undergo the configured generation, geometry,
 alignment and optional background checks. Original candidates remain available.
 Unchanged interaction energies are reused; the initial panel seeds reselection.
 
 The trial is checked for permitted product lengths, window containment,
-preservation of covered positions and same-pool layout. It is accepted only when
+preservation of covered interior positions and same-pool layout. Selected
+coverage may shift inward at each target end by up to the configured
+`--pdr-expansion-bases` per round (20 bp by default). It is accepted only when
 valid and improved under the configured objective without worsening either pool.
 Otherwise the initial panel remains final. `.expanded.*` outputs describe the
 trial even when rejected; `.coverage.svg` describes the actual final panel.
 No-op expansion can produce no trial reports.
+
+### Testing multiple expansion rounds
+
+The default remains one pass. To try up to five cumulative passes:
+
+```bash
+./bin/dpro -i "$targets" -o "$out/up-to-five" \
+  --dimer-dg-cutoff "$cutoff" --pdr-expansion-rounds 5
+```
+
+The args-file key is `pdr_expansion_rounds = 5`. This is separate from
+`--dimer-rounds`, which still accepts only 1 and does not control PDR expansion.
+Each accepted pass carries forward its expanded window lengths, candidates and
+selected panel. Only currently affected or min-max bottleneck windows are
+expanded again, within the same layout bounds; unchanged interaction energies
+are reused.
+
+The run stops at the requested limit or when a pass produces no accepted
+improvement. Cutoff objectives also stop when no affected primers remain;
+min-max continues independently of that count. A rejected pass does not replace the
+last accepted panel or enlarge the windows used by that panel. Thus requesting
+five rounds can finish after one round.
+
+`.expansion-rounds.tsv` records each attempted pass, its status, before/after
+affected counts per pool, worst interaction energies in cal/mol before/after,
+the expansion objective and added-pair count, followed by the stop reason.
+For min-max, `.expansion.tsv` also identifies each targeted primer side.
+
+To explore min-max improvement without choosing a cutoff:
+
+```bash
+./bin/dpro -i "$targets" -o "$out/minmax" \
+  --dimer-objectives min-max --pdr-expansion-rounds 5
+```
+
+With a limit above 1, each attempt has a `.round<N>.*` prefix, including its
+baseline, trial and retained panel. Top-level `.before-expansion.*` remains the
+initial panel; top-level final outputs retain the last accepted panel. The
+top-level `.expanded.*` comparison describes that accepted trial, or the first
+trial if no round was accepted. Later rejected trials remain under their round
+prefixes. The plotter shows a compact initial/final comparison by default;
+`--all-rounds` adds full tracks for every attempt. Keep the cutoff, main search budget and seed fixed when comparing
+one-round and multi-round runs.
 
 `--dimer-start-prefix` is an advanced warm start from
 `<prefix>.poolN.<method>.primers.tsv`. Candidate indices, sequences, positions,
@@ -230,5 +315,5 @@ it. Both modes produce the same design results. Use `--log-file /path/to/run.txt
 for a custom archive. Reusing a prefix or log path can overwrite previous files.
 
 Full runs can be expensive: main selection defaults to 400 restarts per
-objective/pool, with up to `5 * -I` proposals per restart. Landscape searches have
+objective/pool, with `--dimer-iterations` (5000) proposals per restart. Landscape searches have
 separate budgets. Graph exports and persistent caches can also be large.

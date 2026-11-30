@@ -32,7 +32,7 @@ Replace `targets` with one aligned FASTA or a directory containing only intended
 
 ```bash
 ./bin/dpro -i "$targets" -o "$out/landscape" \
-  --landscape-only --dimer-landscape-points 10
+  --dimer-landscape-only --dimer-landscape-points 10
 ```
 
 Open **`$out/landscape.landscape.svg`** in a browser and inspect both pools.
@@ -68,7 +68,7 @@ commands. Unchanged interaction energies are reused automatically.
 Open **`$out/final.coverage.svg`** for the actual final panel. Check
 **`$out/final.expansion.tsv`** for whether expansion was accepted.
 
-For a Before-versus-Trial SVG, follow the
+For an initial/final comparison SVG with a compact round history, follow the
 [comparison plotting instructions](docs/workflow.md#5-check-the-outcome-and-view-the-svgs).
 Full logs and effective settings are saved as `<prefix>.log` and `<prefix>.args`.
 

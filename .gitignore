@@ -1,13 +1,28 @@
-bin
-build
-scripts
-.vscode
-log
-note
-data
-test
-!scripts/
-scripts/*
-!scripts/plot_pdr_expansion.py
+# Build artifacts
+/bin/
+/build/
+
+# Local data, backups, notes, logs
+/data/
+/bak/
+/log/
+/note/
+/test/
 dpro-error.log
 .dpro-dimer-cache/
+
+# Scripts: only the plotting script is tracked
+/scripts/*
+!/scripts/plot_pdr_expansion.py
+
+# Editor
+.vscode/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Run outputs and benchmark inputs (regenerable)
+/results/
+benchmark/runs/
+benchmark/data/

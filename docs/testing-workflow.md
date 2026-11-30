@@ -34,9 +34,17 @@ The suite covers:
 - CLI validation, saved args, defaults, and disabled/removed options.
 - Primer orientation, dimer temperature ranges and concurrent calculations.
 - Pair coordinates/product lengths, allowed-pair selection and MSA retention.
-- Joint sequence coverage, 3-prime mismatches, ambiguous sites and ranking ties.
+- Joint sequence coverage, fraction-bound ranking, strand orientation, 3-prime mismatches, ambiguous sites and ranking ties.
+- Experimental candidate-based PDR objectives: individual-primer coverage,
+  3-prime-gated reference binding, best-N summaries, side-specific window costs and
+  configuration replay on synthetic alignments. Default feasibility is unchanged.
+- Pair PDR objectives (`binding`, `coverage`): mismatch-tier scores, per-sequence
+  averaging over MSA rows, 3-prime-gated binding, coverage best-N summaries and
+  pair ranking that follows the objective (`test_pair_objectives`).
 - Expansion clipping, unaffected PDRs remaining fixed, same-pool separation,
   acceptance/fallback, and final report consistency.
+- Cumulative expansion-round limits, carried-forward window lengths, per-round
+  reports, final-panel promotion and early stopping (`test_pdr_expansion_rounds_cli`).
 - Landscape-only mode, cutoff decision/result logs, combined SVG contents and
   absence of selected-panel outputs.
 - Full text logs, live terminal collapse, plain fallback, errors and interruption.
@@ -77,12 +85,14 @@ python3 scripts/plot_pdr_expansion.py results/validation/fmd
 
 The BTV-named args file is a design preset; `-i` overrides its input. The final
 effective settings are saved as `results/validation/fmd.args`. A previous run
-using 400 restarts and `-I 1000` retained 25 amplicons and improved 2 affected
+using 400 restarts and 5000 proposals per restart (`--dimer-iterations 5000`) retained 25 amplicons and improved 2 affected
 primers to 0. Treat that as a regression reference for this input, version and
 seed, not a general quality guarantee.
 
 Open `results/validation/fmd.expansion-comparison.svg`. Gray boxes are original
-PDRs, purple spans are expansions, and red arrows/underlines are affected primers.
+PDRs and purple spans are expansions. Primer arrows use a fixed light grey-violet-ink
+scale for worst same-pool dimer ΔG (−2000 to −4000 cal/mol); darker means
+more negative. Links, affected-primer stars and underlines are omitted.
 
 ## 3. Larger alignment smoke test: Zika
 
@@ -93,7 +103,7 @@ search budget for a functional smoke test:
 ./bin/dpro --args examples/btv-expand.args \
   -i scripts/ZIKA.msa.fasta.filtered.fasta \
   --dimer-dg-cutoff -3000 \
-  --dimer-restarts 200 -I 200 \
+  --dimer-restarts 200 --dimer-iterations 1000 \
   -o results/validation/zika-smoke
 
 cat results/validation/zika-smoke.expansion.tsv
@@ -102,10 +112,11 @@ cat results/validation/zika-smoke.dimer-summary.tsv
 python3 scripts/plot_pdr_expansion.py results/validation/zika-smoke
 ```
 
-`-I 200` means 1,000 proposals per restart; 200 restarts is 200,000 proposals
+`--dimer-iterations 1000` is 1,000 proposals per restart; 200 restarts is 200,000 proposals
 per pool/search. This is a smoke budget, not an optimality guarantee. The tested
 run selected 35 amplicons and accepted an improvement from 2 affected primers to
-0, while preserving coverage and same-pool separation.
+0, while preserving interior coverage and same-pool separation. Terminal
+coverage may shift by up to the configured expansion budget per round.
 
 For the actual cutoff-choice workflow, first run the landscape separately:
 
@@ -129,7 +140,7 @@ After the FMD run:
 
 ```bash
 ./bin/dpro --args results/validation/fmd.args \
-  -S 42 -o results/validation/fmd-repeat
+  --seed 42 -o results/validation/fmd-repeat
 
 cmp results/validation/fmd.bed results/validation/fmd-repeat.bed
 ```
@@ -146,7 +157,7 @@ Use an extreme cutoff only as a software edge case:
 ./bin/dpro --args examples/btv-expand.args \
   -i scripts/FMD.msa.fasta.filtered.fasta \
   --dimer-dg-cutoff -1000000 \
-  --dimer-restarts 20 -I 20 \
+  --dimer-restarts 20 --dimer-iterations 100 \
   -o results/validation/fmd-no-affected
 
 cat results/validation/fmd-no-affected.expansion.tsv
@@ -199,8 +210,9 @@ software quality; candidate availability and sequence variation differ.
 1. The input, seed, cutoff, length requirements and search budgets in `.args`.
 2. The expansion status before interpreting any trial as the final panel.
 3. Affected primers before/after at the same cutoff, plus newly affected primers.
-4. Actual product lengths, zero same-pool overlap, and no loss of original
-   covered positions. The regression tests check these independently.
+4. Actual product lengths, zero same-pool overlap, no new internal coverage gaps,
+   and terminal shifts within the configured expansion budget per round. The
+   regression tests check these independently.
 5. MSA scores for selected replacements in `.pair-msa.tsv`: MSA filtering is
    relative and does not guarantee that the replacement has non-decreasing MSA
    robustness. Geometric coverage is different from MSA sequence coverage.
@@ -209,3 +221,10 @@ software quality; candidate availability and sequence variation differ.
 
 Computational constraints and these regression results do not establish
 experimental amplification performance.
+
+The experimental joint-PDR regressions use synthetic alignments to check same-row
+joint coverage diagnostics, weaker-side binding, missing-slot penalties,
+invariance of joint scoring/layouts to mismatch and 3-prime settings, both fixed
+and midpoint DP layouts, and agreement between fractional
+final scoring and its threshold surrogate. Downstream pair-binding tests separately verify that terminal handling still
+applies during primer selection.

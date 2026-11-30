@@ -16,6 +16,7 @@ public:
     static RunLog* active();
     std::size_t begin(const std::string& title);
     void end(std::size_t id, const std::string& summary, bool failed);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -28,6 +29,7 @@ public:
     RunLogBlock(const RunLogBlock&) = delete;
     RunLogBlock& operator=(const RunLogBlock&) = delete;
     void complete(const std::string& summary = "");
+
 private:
     RunLog* log_;
     std::size_t id_;
