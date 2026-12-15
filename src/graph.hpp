@@ -2,6 +2,9 @@
 #include "utility.hpp"
 #include "thal.hpp"
 #include <array>
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
 
 struct DimerCutoffMetrics {
     std::size_t below_cutoff = 0;
@@ -30,6 +33,20 @@ public:
                             double selection_cutoff);
 
     const std::vector<DimerLandscapePoint>& landscape() const { return landscape_points; }
+
+    // Replace the allowed pairs and their template binding (pair-MSA joint bound
+    // fraction, each in [0,1]). binding[g] is either empty (group g unscored) or
+    // parallel to choices[g]. Used by tests and graphs loaded from files.
+    void set_pair_choices(const std::vector<std::vector<std::pair<index_t, index_t>>>& choices,
+                          const std::vector<std::vector<double>>& binding);
+    // {min, mean} template binding of the selected pairs over scored groups;
+    // {0, 0} when no group is scored. Breaks min-affected-primers ties only.
+    std::array<double, 2> panel_pair_binding(const std::vector<index_t>& solution) const;
+    // Dimer load: sum of the bound fractions (at the dimer minimum temperature, --dna) of
+    // every selected same-pool interaction, self-dimers included. 0 for graphs without
+    // primer sequences. min-affected-primers compares it in kDimerLoadBandDecades-wide
+    // log10 bands, after the affected count and before template binding.
+    double dimer_load(const std::vector<index_t>& solution) const;
 
     KPartiteGraph(const std::vector<PrimerOutput>& input, double dimer_min_c, double dimer_max_c,
                   const std::string& export_prefix = "");
@@ -123,7 +140,21 @@ private:
     index_t K, N;
     std::vector<index_t> valid_N;
     std::vector<std::vector<std::pair<index_t, index_t>>> pair_choices;
+    // Self-dimer weight of each candidate node (same weight and hard 3' rules as pair
+    // edges), scored as a loop edge on the node by every objective and metric. Empty
+    // for graphs built without primer sequences (tests, file input): no self terms.
+    std::vector<weight_t> self_dg;
+    // Bound fractions for dimer_load(): pair_fraction is (K*N)^2, symmetric.
+    std::vector<float> pair_fraction, self_fraction;
+    weight_t self_weight(index_t p, index_t n) const {
+        return self_dg.empty() ? std::numeric_limits<weight_t>::max() : self_dg[index(p, n)];
+    }
     void validate_pair_choices(const std::vector<index_t>& solution) const;
+    std::vector<std::unordered_map<std::uint64_t, double>> pair_binding;
+    void index_pair_binding(const std::vector<std::vector<double>>& binding);
+    static std::uint64_t pair_key(index_t left, index_t right) {
+        return (std::uint64_t(left) << 32) | std::uint64_t(right);
+    }
     weight_t dfs(index_t k, index_t* solution, std::size_t* count);
     void dfs2(index_t k, index_t* solution, weight_t precost, weight_t* max, std::size_t* count);
     weight_t bound(index_t k, index_t* solution);

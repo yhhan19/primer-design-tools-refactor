@@ -41,9 +41,6 @@ bool pair_msa_ranks_before(const PrimerResult& a, const PrimerResult& b,
     if (x.joint_coverage != y.joint_coverage) {
         return x.joint_coverage > y.joint_coverage;
     }
-    if (x.joint_3prime_match != y.joint_3prime_match) {
-        return x.joint_3prime_match > y.joint_3prime_match;
-    }
     return x.joint_bound_fraction > y.joint_bound_fraction;
 }
 
@@ -141,8 +138,8 @@ void score_candidate_pairs_msa(PrimerOutput& output, const std::vector<std::stri
     for (auto& pair : output.pairs) {
         const auto& left = assess(pair.left, false);
         const auto& right = assess(pair.right, true);
-        std::size_t passing = 0, perfect = 0, terminal = 0, unknown = 0;
-        double bound_sum = 0, coverage_score_sum = 0;
+        std::size_t passing = 0, terminal = 0, unknown = 0;
+        double bound_sum = 0, coverage_score_sum = 0, left_sum = 0, right_sum = 0;
         for (std::size_t i = 0; i < sequences.size(); ++i) {
             const auto& l = left[i];
             const auto& r = right[i];
@@ -156,24 +153,24 @@ void score_candidate_pairs_msa(PrimerOutput& output, const std::vector<std::stri
                 r.terminal_mismatches <= args.pair_max_3prime_mismatches) {
                 ++passing;
             }
-            if (l.mismatches == 0 && r.mismatches == 0) {
-                ++perfect;
-            }
             if (l.terminal_mismatches == 0 && r.terminal_mismatches == 0) {
                 ++terminal;
             }
             // Both sites must be usable on this SAME variant. Terminal failures
             // have bound_fraction=0 even if a shifted duplex could be stable.
             bound_sum += std::min(l.bound_fraction, r.bound_fraction);
+            left_sum += l.bound_fraction;
+            right_sum += r.bound_fraction;
             coverage_score_sum +=
                 std::min(mismatch_tier_score(l, args), mismatch_tier_score(r, args));
         }
         const double n = sequences.size();
         pair.msa.joint_coverage = passing / n;
-        pair.msa.joint_perfect_match = perfect / n;
         pair.msa.joint_3prime_match = terminal / n;
         pair.msa.unknown_fraction = unknown / n;
         pair.msa.joint_bound_fraction = bound_sum / n;
+        pair.msa.left_bound_fraction = left_sum / n;
+        pair.msa.right_bound_fraction = right_sum / n;
         pair.msa.joint_coverage_score = coverage_score_sum / n;
         pair.msa.binding_temperature_c = args.binding_temp;
         pair.msa.binding_concentration_nM = args.dna_conc;
@@ -209,10 +206,6 @@ bool pair_msa_bound_eligible(const PrimerResult& pair, double cutoff) {
 }
 
 std::size_t retain_candidate_pairs_msa(PrimerOutput& output, const Args& args) {
-    if (!std::isfinite(args.pair_keep_percent) || args.pair_keep_percent < 0 ||
-        args.pair_keep_percent > 100 || args.pair_min_return == 0) {
-        throw std::invalid_argument("Invalid pair MSA retention settings");
-    }
     if (output.pairs.empty()) {
         return 0;
     }
@@ -235,10 +228,10 @@ std::size_t retain_candidate_pairs_msa(PrimerOutput& output, const Args& args) {
             "Pair MSA candidates must be ranked with relative-bound-eligible pairs first");
     }
     const std::size_t eligible = std::distance(output.pairs.begin(), eligible_end);
-    const auto percent_count = static_cast<std::size_t>(
-        std::ceil(static_cast<long double>(output.pairs.size()) * args.pair_keep_percent / 100.0L));
-    std::size_t keep = std::min(eligible, std::max(args.pair_min_return, percent_count));
-    // Minimum counts and boundary ties must never resurrect ineligible pairs.
+    // Every relative-bound-eligible pair is kept unless the optional safety cap is set.
+    std::size_t keep =
+        args.pair_max_return ? std::min(eligible, args.pair_max_return) : eligible;
+    // Boundary ties at the cap are kept, but never resurrect ineligible pairs.
     while (keep > 0 && keep < eligible &&
            !pair_msa_ranks_before(output.pairs[keep - 1], output.pairs[keep], args.pdr_objective)) {
         ++keep;
@@ -295,9 +288,6 @@ std::string pair_msa_retention_reason(const std::vector<PrimerResult>& ranked, s
     if (candidate.joint_coverage < boundary.joint_coverage) {
         return "lower_joint_coverage";
     }
-    if (candidate.joint_3prime_match < boundary.joint_3prime_match) {
-        return "lower_joint_3prime_match";
-    }
     if (candidate.joint_bound_fraction < boundary.joint_bound_fraction) {
         return "lower_joint_bound_fraction";
     }
@@ -326,15 +316,17 @@ void print_pair_msa_ranking(std::ostream& out, const std::vector<PrimerResult>& 
         << (args.pdr_objective == "pair-binding" ? "joint bound fraction > joint coverage score"
             : args.pdr_objective == "coverage"
                 ? "joint coverage score > joint bound fraction"
-                : "joint coverage > joint exact 3-prime match > joint bound fraction")
+                : "joint coverage > joint bound fraction")
         << " (follows --pdr-objective)\n"
         << "  Coverage limits per primer: total mismatches <= " << args.pair_max_mismatches
         << "; 3-prime mismatches <= " << args.pair_max_3prime_mismatches << " in last "
         << args.pair_3prime_window << " bases\n"
         << "  Binding reference: " << args.binding_temp << " C, " << args.dna_conc << " nM each\n"
-        << "  Retained " << kept << '/' << ranked.size() << " pairs (top " << args.pair_keep_percent
-        << "%, minimum " << args.pair_min_return
-        << ", complete boundary ties among eligible pairs)\n";
+        << "  Retained " << kept << '/' << ranked.size() << " pairs (all eligible"
+        << (args.pair_max_return ? ", capped at " + std::to_string(args.pair_max_return) +
+                                       " with complete boundary ties"
+                                 : "")
+        << ")\n";
     log << "  Excluded zero-binding pairs: "
         << std::count_if(ranked.begin(), ranked.end(),
                          [](const auto& pair) { return pair.msa.joint_bound_fraction == 0; })

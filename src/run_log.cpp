@@ -430,3 +430,30 @@ void configure_run_log(const std::string& path, const std::string& mode) {
         log->configure(path, mode);
     }
 }
+
+struct QuietScope::Impl {
+    std::ofstream file;
+    std::streambuf *out = nullptr, *err = nullptr;
+    RunLog* log = nullptr;
+};
+
+QuietScope::QuietScope(const std::string& path) : impl_(std::make_unique<Impl>()) {
+    impl_->file.open(path, std::ios::app);
+    if (!impl_->file) {
+        throw std::runtime_error("Cannot write " + path);
+    }
+    std::cout.flush();
+    std::cerr.flush();
+    impl_->out = std::cout.rdbuf(impl_->file.rdbuf());
+    impl_->err = std::cerr.rdbuf(impl_->file.rdbuf());
+    impl_->log = current_log;
+    current_log = nullptr;
+}
+
+QuietScope::~QuietScope() {
+    std::cout.flush();
+    std::cerr.flush();
+    std::cout.rdbuf(impl_->out);
+    std::cerr.rdbuf(impl_->err);
+    current_log = impl_->log;
+}

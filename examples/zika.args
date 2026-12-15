@@ -1,0 +1,42 @@
+# Zika pilot design (benchmark/data/zika-pilot training alignment).
+# Step 1, landscape:
+#   ./bin/dpro --args examples/zika.args -o results/zika/landscape \
+#     --experimental --dimer-landscape-only --dimer-landscape-points 10
+# Step 2, final panel at the chosen cutoff:
+#   ./bin/dpro --args examples/zika.args -o results/zika/final --dimer-dg-cutoff <cutoff>
+# Create results/zika first. Options after --args override this file.
+
+# --- Input / output ---
+input_file  = benchmark/data/zika-pilot/train.msa.fasta   # 40 aligned genomes
+output_file = results/zika/final
+
+# --- Assay (same product range as the benchmark: 380-420 bp, target 400) ---
+amplicon_min_length = 380
+amplicon_max_length = 420
+binding_temp = 60
+dimer_min_temp = 58
+dimer_max_temp = 62
+mv   = 50
+dv   = 1.5
+dntp = 0.6
+dna  = 200
+
+# --- Background screening: none (no -r), as in the benchmark ---
+# ref_file = scripts/ref/livestock_combined.fna
+
+# --- Variation handling ---
+# site-variation is now experimental and no longer the default (pair-binding is).
+experimental  = 1
+pdr_objective = site-variation     # site-variation | pair-binding | coverage
+
+# --- Dimers ---
+# dimer_dg_cutoff = -3000          # cutoff objectives only (default -3000); pass
+#                                    --dimer-dg-cutoff on the command line so the
+#                                    same file also works with --dimer-objectives min-max
+dimer_restarts = 400
+dimer_iterations = 5000
+pdr_expansion_rounds = 1
+
+# --- Run ---
+threads = 8
+seed = 1                           # benchmark seeds are 1-5

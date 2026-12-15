@@ -15,8 +15,6 @@ pdr_min_score = 0.10000000000000001
 seed = 42
 
 # MSA pair filtering
-pair_keep_percent = 20
-pair_min_return = 5
 pair_max_mismatches = 2
 pair_max_3prime_mismatches = 0
 pair_3prime_window = 5
@@ -27,7 +25,6 @@ dimer_restarts = 400
 dimer_objectives = min-affected-primers
 pdr_expansion = 0
 pdr_expansion_bases = 20
-dimer_rounds = 1
 dimer_landscape_points = 10
 dimer_landscape_adaptive = 1
 dimer_landscape_only = 1

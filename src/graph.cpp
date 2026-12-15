@@ -1,5 +1,6 @@
 #include "graph.hpp"
 #include "run_log.hpp"
+#include "dimer_topology_report.hpp"
 
 KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dimer_min_c,
                              double dimer_max_c, const std::string& export_prefix) {
@@ -19,11 +20,13 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
     }
 
     pair_choices.resize(input.size());
+    std::vector<std::vector<double>> binding(input.size());
     for (std::size_t group = 0; group < input.size(); ++group) {
         const auto& output = input[group];
         if (!output.pairs_required) {
             continue;
         }
+        bool scored = true;
         for (const auto& pair : output.pairs) {
             const auto left =
                 std::find_if(output.left_oligos.begin(), output.left_oligos.end(),
@@ -36,12 +39,18 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
             }
             pair_choices[group].emplace_back(left - output.left_oligos.begin(),
                                              right - output.right_oligos.begin());
+            scored = scored && pair.msa.sequence_count > 0;
+            binding[group].push_back(pair.msa.joint_bound_fraction);
         }
         if (pair_choices[group].empty()) {
             throw std::invalid_argument("No valid candidate pair for pool target " +
                                         std::to_string(group));
         }
+        if (!scored) {
+            binding[group].clear(); // No pair-MSA scores: this group never breaks ties.
+        }
     }
+    index_pair_binding(binding);
 
     auto get_oligo = [&](index_t idx) -> const Oligo* {
         index_t k = idx / N;
@@ -161,11 +170,20 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
         }
     }
 
+    std::size_t step = 1;
     // Compute only cache misses; concurrent duplicate requests share one result.
     const auto cache_before = Thal::dimer_cache_stats();
-    std::vector<weight_t> results(edges.size());
+    // Self-dimers ride along as (i, i) jobs after the pair edges.
+    std::vector<std::pair<index_t, index_t>> jobs = edges;
+    for (index_t p = 0; p < K; ++p) {
+        for (index_t n = 0; n < valid_N[p]; ++n) {
+            jobs.emplace_back(index(p, n), index(p, n));
+        }
+    }
+    total_edges = jobs.size();
+    step = std::max((std::size_t)1, total_edges / 20);
+    std::vector<weight_t> results(jobs.size());
     std::atomic<std::size_t> count(0);
-    std::size_t step = std::max((std::size_t)1, total_edges / 20);
 
     std::atomic<bool> failed(false);
     std::exception_ptr worker_error;
@@ -176,11 +194,11 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
     for (unsigned int t = 0; t < nthreads; t++) {
         threads[t] = std::thread([&, t]() {
             try {
-                for (std::size_t e = t; e < edges.size(); e += nthreads) {
+                for (std::size_t e = t; e < jobs.size(); e += nthreads) {
                     if (failed.load()) {
                         break;
                     }
-                    auto [i, j] = edges[e];
+                    auto [i, j] = jobs[e];
                     results[e] = Thal::compute_dimer_worst_dg(
                         primer_sequences[i], primer_sequences[j], dimer_min_c, dimer_max_c);
                     std::size_t c = count.fetch_add(1) + 1;
@@ -266,6 +284,39 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
     for (std::size_t e = 0; e < edges.size(); e++) {
         auto [i, j] = edges[e];
         graph[i][j] = graph[j][i] = results[e];
+    }
+    self_dg.assign(std::size_t(K) * N, 0);
+    for (std::size_t e = edges.size(); e < jobs.size(); ++e) {
+        self_dg[jobs[e].first] = results[e];
+    }
+    // Bound fractions once, so the dimer-load tie-break costs a lookup per edge.
+    {
+        const std::size_t nodes = std::size_t(K) * N;
+        const double conc = Thal::dna_conc_nM();
+        pair_fraction.assign(nodes * nodes, 0.0f);
+        self_fraction.assign(nodes, 0.0f);
+        for (std::size_t e = 0; e < jobs.size(); ++e) {
+            const auto [i, j] = jobs[e];
+            const auto f =
+                static_cast<float>(dimer_bound_fraction(results[e], dimer_min_c, conc, false));
+            if (i == j) {
+                self_fraction[i] = f;
+            } else {
+                pair_fraction[std::size_t(i) * nodes + j] = f;
+                pair_fraction[std::size_t(j) * nodes + i] = f;
+            }
+        }
+    }
+    if (!export_prefix.empty()) {
+        std::ofstream selfs(export_prefix + ".self-dimers.tsv");
+        selfs << "node_id\tweight_cal_per_mol\n"
+              << std::setprecision(std::numeric_limits<double>::max_digits10);
+        for (std::size_t e = edges.size(); e < jobs.size(); ++e) {
+            selfs << jobs[e].first << '\t' << results[e] << '\n';
+        }
+        if (!selfs) {
+            throw std::runtime_error("Failed writing self-dimer export: " + export_prefix);
+        }
     }
 
     std::cout << std::string(TW, '-') << "\n"
@@ -977,6 +1028,10 @@ weight_t KPartiteGraph::full_bottleneck(const std::vector<index_t>& sol, index_t
     weight_t min_w = std::numeric_limits<weight_t>::max();
     for (index_t p = 0; p < K; ++p) {
         assert(sol[p] < valid_N[p]);
+        if (const weight_t self = self_weight(p, sol[p]); self < min_w) {
+            min_w = self;
+            bn_p = p;
+        }
         for (index_t q = p + 1; q < K; ++q) {
             assert(sol[q] < valid_N[q]);
             weight_t w = graph[index(p, sol[p])][index(q, sol[q])];
@@ -1173,6 +1228,77 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_tabu(std::size_t restarts,
               << "Best bottleneck: " << out_threshold << "\n";
 
     return best_solution;
+}
+
+void KPartiteGraph::index_pair_binding(const std::vector<std::vector<double>>& binding) {
+    if (binding.size() != pair_choices.size()) {
+        throw std::invalid_argument("Pair binding must cover every pair group");
+    }
+    std::vector<std::unordered_map<std::uint64_t, double>> maps(binding.size());
+    for (std::size_t group = 0; group < binding.size(); ++group) {
+        if (binding[group].empty()) {
+            continue;
+        }
+        if (binding[group].size() != pair_choices[group].size()) {
+            throw std::invalid_argument("Pair binding must parallel the allowed pairs");
+        }
+        for (std::size_t i = 0; i < binding[group].size(); ++i) {
+            const double value = binding[group][i];
+            if (!std::isfinite(value) || value < 0 || value > 1) {
+                throw std::invalid_argument("Pair binding must be finite and in [0,1]");
+            }
+            const auto& choice = pair_choices[group][i];
+            maps[group][pair_key(choice.first, choice.second)] = value;
+        }
+    }
+    pair_binding = std::move(maps);
+}
+
+void KPartiteGraph::set_pair_choices(
+    const std::vector<std::vector<std::pair<index_t, index_t>>>& choices,
+    const std::vector<std::vector<double>>& binding) {
+    if (choices.size() * 2 != K) {
+        throw std::invalid_argument("Pair choices need one group per amplicon");
+    }
+    for (std::size_t group = 0; group < choices.size(); ++group) {
+        for (const auto& choice : choices[group]) {
+            const index_t left_n = valid_N.empty() ? N : valid_N[2 * group];
+            const index_t right_n = valid_N.empty() ? N : valid_N[2 * group + 1];
+            if (choice.first >= left_n || choice.second >= right_n) {
+                throw std::invalid_argument("Pair choice refers to a missing candidate");
+            }
+        }
+    }
+    auto previous = pair_choices;
+    pair_choices = choices;
+    try {
+        index_pair_binding(binding);
+    } catch (...) {
+        pair_choices = std::move(previous); // Leave the graph unchanged on bad input.
+        throw;
+    }
+}
+
+std::array<double, 2>
+KPartiteGraph::panel_pair_binding(const std::vector<index_t>& solution) const {
+    double lowest = 1, total = 0;
+    std::size_t scored = 0;
+    for (std::size_t group = 0; group < pair_binding.size(); ++group) {
+        if (pair_binding[group].empty() || 2 * group + 1 >= solution.size()) {
+            continue;
+        }
+        const auto found =
+            pair_binding[group].find(pair_key(solution[2 * group], solution[2 * group + 1]));
+        // Selections always come from pair_choices; an unlisted pair scores as unbound.
+        const double value = found == pair_binding[group].end() ? 0.0 : found->second;
+        lowest = std::min(lowest, value);
+        total += value;
+        ++scored;
+    }
+    if (!scored) {
+        return {0, 0};
+    }
+    return {lowest, total / scored};
 }
 
 void KPartiteGraph::validate_pair_choices(const std::vector<index_t>& solution) const {
@@ -1411,8 +1537,11 @@ weight_t KPartiteGraph::rank_bottleneck_score(const std::vector<index_t>& soluti
     }
     validate_pair_choices(solution);
     std::vector<weight_t> edges;
-    edges.reserve(edge_count);
+    edges.reserve(edge_count + K);
     for (index_t p = 0; p < K; ++p) {
+        if (!self_dg.empty()) {
+            edges.push_back(self_weight(p, solution[p]));
+        }
         for (index_t q = p + 1; q < K; ++q) {
             const weight_t w = graph[index(p, solution[p])][index(q, solution[q])];
             if (!std::isfinite(w)) {
@@ -1438,6 +1567,9 @@ weight_t KPartiteGraph::dimer_sum_score(const std::vector<index_t>& solution) co
     validate_pair_choices(solution);
     weight_t total = 0;
     for (index_t p = 0; p < K; ++p) {
+        if (!self_dg.empty()) {
+            total += self_weight(p, solution[p]);
+        }
         for (index_t q = p + 1; q < K; ++q) {
             const weight_t w = graph[index(p, solution[p])][index(q, solution[q])];
             if (!std::isfinite(w)) {
@@ -1452,10 +1584,28 @@ weight_t KPartiteGraph::dimer_sum_score(const std::vector<index_t>& solution) co
     return total;
 }
 
+double KPartiteGraph::dimer_load(const std::vector<index_t>& solution) const {
+    if (pair_fraction.empty() || solution.size() != K) {
+        return 0;
+    }
+    const std::size_t nodes = std::size_t(K) * N;
+    double load = 0;
+    for (index_t p = 0; p < K; ++p) {
+        const std::size_t a = index(p, solution[p]);
+        load += self_fraction[a];
+        const float* row = pair_fraction.data() + a * nodes;
+        for (index_t q = p + 1; q < K; ++q) {
+            load += row[index(q, solution[q])];
+        }
+    }
+    return load;
+}
+
 std::size_t KPartiteGraph::count_below_cutoff(const std::vector<index_t>& solution,
                                               weight_t cutoff) const {
     std::size_t count = 0;
     for (index_t p = 0; p < K; ++p) {
+        count += self_weight(p, solution[p]) < cutoff;
         for (index_t q = p + 1; q < K; ++q) {
             count += graph[index(p, solution[p])][index(q, solution[q])] < cutoff;
         }
@@ -1485,6 +1635,11 @@ DimerCutoffMetrics KPartiteGraph::dimer_cutoff_metrics(const std::vector<index_t
     DimerCutoffMetrics metrics;
     std::vector<bool> affected(K, false);
     for (index_t p = 0; p < K; ++p) {
+        if (const auto self = self_weight(p, solution[p]); self < cutoff) {
+            ++metrics.below_cutoff;
+            affected[p] = true;
+            metrics.severity += cutoff - self;
+        }
         for (index_t q = p + 1; q < K; ++q) {
             const auto dg = graph[index(p, solution[p])][index(q, solution[q])];
             if (!std::isfinite(dg)) {
@@ -1546,6 +1701,7 @@ KPartiteGraph::selected_primer_worst_dg(const std::vector<index_t>& solution) co
     }
     std::vector<weight_t> minima(K, std::numeric_limits<weight_t>::max());
     for (index_t p = 0; p < K; ++p) {
+        minima[p] = std::min(minima[p], self_weight(p, solution[p]));
         for (index_t q = p + 1; q < K; ++q) {
             const auto dg = graph[index(p, solution[p])][index(q, solution[q])];
             if (!std::isfinite(dg)) {
@@ -1635,29 +1791,73 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
                                                          std::size_t allowed_bad, bool sum,
                                                          std::optional<weight_t> cutoff,
                                                          CutoffObjective cutoff_objective) {
-    using Objective = std::array<weight_t, 3>;
-    auto score = [&](const std::vector<index_t>& solution) -> Objective {
+    // Priority 0 counts selected pairs forbidden by the hard 3' rules (edge weight
+    // kForbiddenDimerDg), so a panel with fewer forbidden pairs always wins,
+    // whatever the objective. It is always 0 when no rule is set.
+    using Objective = std::array<weight_t, 5>;
+    bool any_forbidden = false;
+    for (index_t p = 0; p < K && !any_forbidden; ++p) {
+        for (index_t a = 0; a < valid_N[p] && !any_forbidden; ++a) {
+            any_forbidden = self_weight(p, a) <= kForbiddenDimerDg / 2;
+        }
+    }
+    for (index_t p = 0; p < K && !any_forbidden; ++p) {
+        for (index_t q = p + 1; q < K && !any_forbidden; ++q) {
+            for (index_t a = 0; a < valid_N[p] && !any_forbidden; ++a) {
+                for (index_t b = 0; b < valid_N[q]; ++b) {
+                    if (graph[index(p, a)][index(q, b)] <= kForbiddenDimerDg / 2) {
+                        any_forbidden = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    auto forbidden_pairs = [&](const std::vector<index_t>& solution) -> weight_t {
+        if (!any_forbidden) {
+            return 0;
+        }
+        std::size_t count = 0;
+        for (index_t p = 0; p < K; ++p) {
+            count += self_weight(p, solution[p]) <= kForbiddenDimerDg / 2;
+            for (index_t q = p + 1; q < K; ++q) {
+                count += graph[index(p, solution[p])][index(q, solution[q])] <=
+                         kForbiddenDimerDg / 2;
+            }
+        }
+        return static_cast<weight_t>(count);
+    };
+    auto base_score = [&](const std::vector<index_t>& solution) -> std::array<weight_t, 4> {
         if (cutoff_objective == CutoffObjective::PrimerBound) {
-            return {primer_fraction_bound_score(solution, allowed_bad), 0, 0};
+            return {primer_fraction_bound_score(solution, allowed_bad), 0, 0, 0};
         }
         if (cutoff_objective != CutoffObjective::Pairs) {
             const auto metrics = dimer_cutoff_metrics(solution, *cutoff);
             if (cutoff_objective == CutoffObjective::Primers) {
-                return {-static_cast<weight_t>(metrics.affected_primers), 0, 0};
+                // Lexicographic: affected count; then the dimer-load band (coarse, so
+                // binding still decides within a band); then the weakest, then average,
+                // selected pair's template binding.
+                const auto binding = panel_pair_binding(solution);
+                return {-static_cast<weight_t>(metrics.affected_primers),
+                        -dimer_load_band(dimer_load(solution)), binding[0], binding[1]};
             }
-            return {-static_cast<weight_t>(metrics.affected_amplicons), -metrics.severity, 0};
+            return {-static_cast<weight_t>(metrics.affected_amplicons), -metrics.severity, 0, 0};
         }
         if (cutoff) {
-            return {-static_cast<weight_t>(count_below_cutoff(solution, *cutoff)), 0, 0};
+            return {-static_cast<weight_t>(count_below_cutoff(solution, *cutoff)), 0, 0, 0};
         }
         if (sum) {
-            return {dimer_sum_score(solution), 0, 0};
+            return {dimer_sum_score(solution), 0, 0, 0};
         }
         if (allowed_bad > 0) {
-            return {rank_bottleneck_score(solution, allowed_bad), 0, 0};
+            return {rank_bottleneck_score(solution, allowed_bad), 0, 0, 0};
         }
         index_t ignored = 0;
-        return {full_bottleneck(solution, ignored), 0, 0};
+        return {full_bottleneck(solution, ignored), 0, 0, 0};
+    };
+    auto score = [&](const std::vector<index_t>& solution) -> Objective {
+        const auto base = base_score(solution);
+        return {-forbidden_pairs(solution), base[0], base[1], base[2], base[3]};
     };
     for (index_t p = 0; p < K; ++p) {
         if (valid_N[p] == 0) {
@@ -1669,14 +1869,15 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
 
     std::vector<index_t> best_solution(K, 0);
     out_threshold = std::numeric_limits<weight_t>::lowest();
-    Objective best_cost{out_threshold, out_threshold, out_threshold};
+    Objective best_cost{out_threshold, out_threshold, out_threshold, out_threshold,
+                        out_threshold};
     for (const auto& seed : search_seeds) {
         const auto value = score(seed);
         observe_panel(seed);
         if (value > best_cost) {
             best_cost = value;
             best_solution = seed;
-            out_threshold = value[0];
+            out_threshold = value[1];
         }
     }
 
@@ -1766,8 +1967,9 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
                     continue;
                 }
                 delta = candidate[priority] - current[priority];
-                if ((cutoff_objective == CutoffObjective::Amplicons && priority == 1) ||
-                    (cutoff_objective == CutoffObjective::Primers && priority == 2)) {
+                // Priority 0: forbidden-pair count. Primers: priority 2 is the integer
+                // dimer-load band; binding tie-breaks (3-4) are fractions in [0,1].
+                if (cutoff_objective == CutoffObjective::Amplicons && priority == 2) {
                     delta /= 1000.0;
                 }
                 break;
@@ -1801,12 +2003,12 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
         bool improved = local_best_cost > best_cost;
         if (improved) {
             best_cost = local_best_cost;
-            out_threshold = best_cost[0];
+            out_threshold = best_cost[1];
             best_solution = local_best;
         }
         if (improved || r % 100 == 0) {
             std::cout << std::right << std::fixed << std::setprecision(4) << std::setw(10) << r
-                      << std::setw(15) << local_best_cost[0] << std::setw(15) << out_threshold
+                      << std::setw(15) << local_best_cost[1] << std::setw(15) << out_threshold
                       << std::setw(10) << iter << std::setw(12) << std::scientific
                       << std::setprecision(2) << temp << (improved ? "  *" : "") << "\n";
         }
@@ -1817,6 +2019,10 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
                   : cutoff_objective != CutoffObjective::Pairs     ? "Best affected objective: "
                                                                    : "Best bottleneck: ")
               << std::fixed << std::setprecision(4) << out_threshold << "\n";
+    if (any_forbidden) {
+        std::cout << "Forbidden 3' pairs (incl. self) in best panel: " << -best_cost[0]
+                  << (best_cost[0] < 0 ? " (no rule-compliant alternative found)" : "") << "\n";
+    }
     if (cutoff_objective != CutoffObjective::Pairs) {
         const auto metrics = dimer_cutoff_metrics(
             best_solution,
@@ -1824,6 +2030,20 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
         std::cout << "Affected primers: " << metrics.affected_primers << " / " << K
                   << "; affected amplicons: " << metrics.affected_amplicons << " / " << K / 2
                   << "; severity: " << metrics.severity << " cal/mol\n";
+        if (cutoff_objective == CutoffObjective::Primers &&
+            std::any_of(pair_binding.begin(), pair_binding.end(),
+                        [](const auto& group) { return !group.empty(); })) {
+            const auto binding = panel_pair_binding(best_solution);
+            std::cout << "Template binding of selected pairs (tie-break): min " << binding[0]
+                      << ", mean " << binding[1] << "\n";
+        }
+        if (cutoff_objective == CutoffObjective::Primers && !pair_fraction.empty()) {
+            const double load = dimer_load(best_solution);
+            std::cout << "Dimer load (sum of bound fractions; tie-break in "
+                      << kDimerLoadBandDecades << "-decade bands): " << std::scientific
+                      << std::setprecision(3) << load << std::fixed << " (band "
+                      << dimer_load_band(load) << ")\n";
+        }
     }
 
     return best_solution;

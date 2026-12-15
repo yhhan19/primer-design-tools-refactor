@@ -1,0 +1,30 @@
+# Pan-serotype DENV panel: four per-serotype alignments as segments, primers
+# pooled into two reactions with ONE global dimer optimization.
+#   mkdir -p results/denv-multiplex && ./bin/dpro --args examples/denv-multiplex.args
+#
+# This is the viable reading of "primers that cross the 4 types": serotype-
+# specific primers multiplexed, which is what DengueSeq (Vogels 2024) does.
+# dpro builds one consensus PER SEGMENT, so no cross-serotype chimera arises.
+# Expect this to be slow: the two-segment test already built a 1.3M-edge
+# dimer graph per pool.
+
+input_file  = data/denv/multiplex       # denv1..denv4 aligned, one file each
+output_file = results/denv-multiplex/all4
+
+amplicon_min_length = 380
+amplicon_max_length = 420
+binding_temp = 60
+dimer_min_temp = 58
+dimer_max_temp = 62
+mv   = 50
+dv   = 1.5
+dntp = 0.6
+dna  = 200
+
+pdr_objective = pair-binding
+dimer_restarts = 400
+dimer_iterations = 5000
+pdr_expansion_rounds = 1
+
+threads = 8
+seed = 1

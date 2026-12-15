@@ -65,6 +65,20 @@ public:
     void run(PipelineContext& ctx);
 };
 
+// Non-optimized benchmark panel (--baseline greedy): a port of benchmark/naive_panel.py's
+// greedy walk. Walks the consensus template taking Primer3's top pair at each step
+// (same Primer3, salt and size settings as the design stages); uses no variation,
+// binding filter, dimer step or expansion. Pair-MSA binding is computed for the
+// reports only. Writes <prefix>.failed.tsv for uncovered spans.
+class GreedyBaselineStage : public Stage {
+public:
+    std::string name() const { return "GreedyBaseline"; }
+
+    std::string short_name() const { return "baseline"; }
+
+    void run(PipelineContext& ctx);
+};
+
 class PDRExpansionStage : public Stage {
 public:
     std::string name() const { return "AffectedRegionExpansion"; }

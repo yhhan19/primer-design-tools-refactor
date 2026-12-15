@@ -1,0 +1,69 @@
+# DENV-1 per-serotype design, all standard settings explicit.
+#   mkdir -p out && ./bin/dpro --args examples/denv1_full.args
+experimental = 0
+
+# I/O
+input_file  = data/denv/corpus/denv1.trim.fasta
+output_file = out/denv1
+console_mode = auto
+
+# PDR (assay: 380-420 bp amplicons)
+amplicon_min_length = 380
+amplicon_max_length = 420
+pdr_length  = 40
+pdr_search  = midpoint
+pdr_objective = pair-binding
+pdr_top_pairs = 5
+seed        = 1
+
+# MSA pair filtering
+pair_min_relative_bound = 0.5
+pair_max_mismatches = 2
+pair_max_3prime_mismatches = 0
+pair_3prime_window = 5
+
+# Dimer selection
+dimer_objectives = min-affected-primers
+dimer_restarts = 400
+dimer_iterations = 5000
+dimer_cache = auto
+dimer_bound_cutoff = 0.0001
+dimer_min_temp = 58
+dimer_max_temp = 62
+
+# Dimer weight: topology (amplifiable 3'-3' overlaps weighted x100, one 3' end x10)
+dimer_weight = topology
+dimer_lambda_linear = 1
+
+# PDR expansion
+pdr_expansion = 1
+pdr_expansion_bases = 20
+pdr_expansion_rounds = 1
+
+# Off-target search (inactive: no ref_file)
+# ref_file = data/denv/background.fasta
+off_target_mode = paired
+off_target_min_product = 1
+off_target_max_product = 1000
+off_target_dg_cutoff = -15000
+off_target_temp = 37
+off_target_max_mismatches = 2
+threads     = 8
+
+# Thermodynamics
+mv          = 50
+dv          = 1.5
+dntp        = 0.6
+dna         = 200
+binding_temp = 60
+
+# Primer3
+p3_opt_size = 20
+p3_min_size = 18
+p3_max_size = 25
+p3_opt_tm   = 60
+p3_min_tm   = 57
+p3_max_tm   = 63
+p3_min_gc   = 40
+p3_max_gc   = 60
+candidate_min_return = 5

@@ -63,13 +63,17 @@ Automaton::Automaton(const std::vector<std::string>& labels, const std::vector<s
     for (std::size_t i = 0; i < data.size(); i++) {
         AutomatonNode* current = root;
         for (std::size_t j = 0; j < data[i].size(); j++) {
-            if (current->children[data[i][j]] == nullptr) {
+            const unsigned char c = static_cast<unsigned char>(data[i][j]);
+            if (c >= ALPHABET_SIZE) {
+                throw std::invalid_argument("Automaton patterns must be ASCII");
+            }
+            if (current->children[c] == nullptr) {
                 AutomatonNode* next = new AutomatonNode();
-                current->children[data[i][j]] = next;
+                current->children[c] = next;
                 next->parent = current;
                 next->ch = data[i][j];
             }
-            current = current->children[data[i][j]];
+            current = current->children[c];
         }
         current->index.push_back(i);
     }
@@ -139,11 +143,17 @@ std::size_t Automaton::search_chunk(const std::string& contig, const char* data,
             q.pop_front();
         }
 
-        while (current != root && current->children[data[i]] == nullptr) {
+        // Reference bytes outside the alphabet cannot match any pattern.
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        if (c >= ALPHABET_SIZE) {
+            current = root;
+            continue;
+        }
+        while (current != root && current->children[c] == nullptr) {
             current = current->prev;
         }
-        if (current->children[data[i]] != nullptr) {
-            current = current->children[data[i]];
+        if (current->children[c] != nullptr) {
+            current = current->children[c];
         }
 
         for (std::size_t k = 0; k < current->index.size(); k++) {

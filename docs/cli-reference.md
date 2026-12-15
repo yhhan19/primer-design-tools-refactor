@@ -41,7 +41,7 @@ Energies are in **cal/mol**, temperatures in **°C**, lengths in **bp**.
 | Product size | `--amplicon-min-length`, `--amplicon-max-length` | 252–420 |
 | Layout | `--pdr-length`, `--pdr-search` | 40, `midpoint` |
 | Candidate feasibility | `--pdr-min-candidates` | 0 (adaptive) |
-| PDR objective | `--pdr-objective` | `site-variation` |
+| PDR objective | `--pdr-objective` | `pair-binding` |
 | Experimental individual summary | `--pdr-top-primers` | 5 |
 | Joint (binding/coverage) summary | `--pdr-top-pairs` | 5 |
 | PDR score bounds | `--pdr-min-score`, `--pdr-max-score` | 0.1, 10000 |
@@ -49,7 +49,7 @@ Energies are in **cal/mol**, temperatures in **°C**, lengths in **bp**.
 | Primer Tm | `--p3-min-tm`, `--p3-opt-tm`, `--p3-max-tm` | 57, 60, 63 |
 | Primer GC | `--p3-min-gc`, `--p3-max-gc` | 40–60% |
 | Shortage warning / single-mode retention floor | `--candidate-min-return` | 5 |
-| Pair retention | `--pair-keep-percent`, `--pair-min-return` | 20%; minimum 5 capped by eligibility; eligible boundary ties retained |
+| Pair retention | `--pair-min-relative-bound`, `--pair-max-return` | all pairs with joint binding >= 0.5 x best; no cap (`--pair-max-return 0`); boundary ties kept at a cap |
 | Relative pair-binding floor | `--pair-min-relative-bound` | 0.5 times the best joint bound fraction per PDR |
 | Pair coverage scoring | `--pair-max-mismatches`, `--pair-max-3prime-mismatches`, `--pair-3prime-window` | 2 total, 0 terminal, 5-base window |
 | Off-target mode | `--off-target-mode` | `paired` |
@@ -59,11 +59,15 @@ Energies are in **cal/mol**, temperatures in **°C**, lengths in **bp**.
 | Reference chunk / I/O block | `--off-target-chunk-size` (`-C`), `--off-target-block-size` (`-B`) | 100000000, 134217728 |
 | Workers | `--threads` (`-t`) | 8 |
 | Objective | `--dimer-objectives`, `--dimer-final-objective` | `min-affected-primers`; final = first listed |
-| Dimer cutoff | `--dimer-dg-cutoff` | −3000 for cutoff objectives |
+| Dimer cutoff | `--dimer-bound-cutoff` (fraction bound) or `--dimer-dg-cutoff` (cal/mol) | fraction bound 0.0001 for cutoff objectives |
+| Dimer edge weight | `--dimer-weight`, `--dimer-lambda-linear` | `topology`; 1 (`best-structure` is experimental) |
+| Hard 3' rules | `--dimer-forbid-3prime-match`, `--dimer-forbid-3prime-mismatch` | 3, 5 (0 = off) |
 | Dimer temperature | `--dimer-min-temp`, `--dimer-max-temp` | 58–62 |
 | Main search | `--dimer-restarts`, `--dimer-iterations`, `--seed` (`-S`) | 400 restarts, 5000 proposals per restart, seed 42 |
 | Expansion | `--pdr-expansion`, `--pdr-expansion-bases` | On for full midpoint runs, 20 bases per edge |
 | Expansion passes | `--pdr-expansion-rounds` | 1; configurable maximum of 1–5 with early stopping |
+| Binding search | `--pdr-expansion-binding-rounds` | 0 (off); 0–10 PDR widenings in the binding search after the dimer passes, `min-affected-primers` only |
+| Binding search resolution | `--pdr-expansion-binding-resolution` | 0.05; binary-search resolution of the relative binding floor tau, in (0,1) |
 | Cache | `--dimer-cache` | `auto` |
 | Concentrations | `--mv`, `--dv`, `--dntp`, `--dna` | 50, 1.5, 0.6 mM; 200 nM DNA |
 | Off-target temperature | `--off-target-temp` | 37 |
@@ -126,9 +130,10 @@ saved configurations. New runs do not produce `.pdr-precheck.tsv` files.
 
 ## Experimental candidate-primer PDR objectives
 
-The default `--pdr-objective site-variation` retains the existing site-risk
-objective. Two opt-in objectives instead evaluate the actual Primer3-valid
-individual primers available in each PDR, separately for left and right windows:
+`--pdr-objective site-variation` retains the original site-risk objective. It is
+no longer the default and now requires `--experimental`. Two further opt-in
+objectives instead evaluate the actual Primer3-valid individual primers
+available in each PDR, separately for left and right windows:
 
 | Objective | Individual-primer quality across alignment rows |
 | --- | --- |
@@ -181,9 +186,10 @@ was not evaluated. No experimental option is enabled by default.
 
 ## Pair PDR objectives
 
-Three standard objectives score left/right region pairs: `site` (alias
-`site-variation`, the default: the two windows' site-risk costs are added),
-`binding` (alias `pair-binding`) and `coverage`. `binding` and `coverage` score
+Three objectives score left/right region pairs: `binding` (alias
+`pair-binding`, the default), `coverage`, and `site` (alias `site-variation`:
+the two windows' site-risk costs are added, and it needs `--experimental`).
+`binding` and `coverage` score
 each region pair `(f,r)` jointly from its actual candidate primer pairs, and
 differ only in the per-sequence value described below. Saved `.args` files store
 the canonical names. The old `pair-coverage` mode (an ungated score) is retired:
@@ -346,8 +352,7 @@ three pairs, the last retained pair and the first dropped pair. Each full
 Zero-binding pairs have reason `zero_joint_bound_fraction`; positive pairs below
 the relative floor have reason `below_relative_bound_fraction`. For other dropped
 pairs, the reason identifies the first lower-priority comparison against
-the last retained pair (`lower_joint_coverage`, `lower_joint_3prime_match` or
-`lower_joint_bound_fraction`); it is not an absolute rejection threshold.
+the last retained pair (`lower_joint_coverage` or `lower_joint_bound_fraction`); it is not an absolute rejection threshold.
 TSV metric values remain fractions from 0 to 1 at full precision.
 
 Primer3 constraints remain active. Repeated Primer3 validation of complete
@@ -356,24 +361,96 @@ and alignment ranking apply after candidate generation.
 
 ## Dimer objectives
 
-Higher interaction energy is better. Objectives exclude self-dimers.
+Higher interaction energy is better. Every objective scores each selected primer's
+self-dimer like a pair (a loop edge on its node).
 
-- `min-affected-primers`: minimize affected-primer count only; default, no
-  secondary tie-breakers.
+- `min-affected-primers` (default): minimize affected-primer count; among panels
+  with equal counts, minimize the dimer-load band, then maximize the selected pairs'
+  template binding (minimum, then mean pair-MSA joint bound fraction). Dimer load is
+  the sum of bound fractions (at `--dimer-min-temp`, `--dna`) over every selected
+  same-pool interaction, self-dimers included, compared in half-decade log10 bands,
+  so binding still decides among panels whose load is within the same band. Neither
+  tie-break ever outweighs one affected primer.
 - `min-affected-amplicons`: minimize affected targets, then total cutoff deficit.
 - `min-below-cutoff`: minimize below-cutoff interactions.
 - `sum`, `min-max`, `top-k-bound`: advanced energy comparisons. They can be
   requested together. `top-k-bound` uses `--dimer-bad-percent` (default 1%) to set
   the allowed number of worst interactions; it is not an affected-primer percentage.
 
-The three cutoff objectives must each be requested alone. An explicit
-`--dimer-dg-cutoff` sets only the threshold; incompatible objectives cause an
+The three cutoff objectives must each be requested alone. The threshold is set
+by `--dimer-bound-cutoff` (equilibrium fraction bound of a primer pair, default
+0.0001) or `--dimer-dg-cutoff` (cal/mol); the later one given wins. A fraction is
+converted once to the equivalent dG at `--dimer-min-temp` and `--dna` (each
+primer), e.g. 0.0001 is about −4090 cal/mol at 58 °C and 200 nM, so selection is
+identical to passing that dG directly. Either option sets only the threshold; incompatible objectives cause an
 error instead of an implicit method switch. For multi-method comparisons,
 `--dimer-final-objective` chooses the final panel; otherwise the first listed objective wins.
 Each objective resets to `--seed`. Equal dimer temperature bounds select one temperature;
 `--off-target-temp` (off-target) and `--binding-temp` (pair binding) are independent of it.
 
-`--dimer-rounds` remains reserved: only 1 is accepted. Main selection uses
+### Topology-aware dimer weight
+
+Dimer selection combines a thermodynamic weight with hard 3' sequence rules.
+
+`--dimer-weight topology` (default) weights each pair by
+
+    dG_eff = min( dG_any, dG_one_end - RT ln(L_lin) )
+
+- `dG_any`: libthal's most stable structure of any kind.
+- `dG_one_end`: best structure with a primer's 3' terminal base paired
+  (libthal END1/END2); that primer can extend once.
+- `L_lin` (`--dimer-lambda-linear`, >= 1, default 1) multiplies the bound
+  fraction of 3'-anchored structures; at low occupancy this equals lowering dG
+  by RT ln L_lin (about 1.5 kcal/mol for L_lin = 10 at 60 °C). With the default
+  L_lin = 1, dG_eff equals dG_any.
+
+Amplifiable dimers (both 3' ends paired, 3'-3') are handled by the hard 3'
+rules below rather than by a weight. The dimer topology SVG marks exact 3'-3'
+overlaps of at least `--dimer-forbid-3prime-match` nt, i.e. exactly the pairs that
+rule forbids; with the rule at 0 no overlaps are detected. `--dimer-lambda-amplifiable`,
+`--dimer-min-overlap` and `--dimer-overhang-tolerance` are retired: the flags and
+saved keys warn and are ignored.
+
+Self-dimers are scored in the dimer selection, not filtered per candidate. Each
+candidate's self-dimer weight (the same weight and hard 3' rules as pair edges, worst
+over the dimer window) is a loop edge on its graph node: it counts toward affected
+primers, below-cutoff interactions, severity and forbidden 3' matches exactly like a
+pair, so the search can trade a candidate's self-dimer against its pair interactions
+and its template binding. A primer with a palindromic 3' end can prime itself and
+amplify. Weights are exported to `<prefix>.pool<N>.kpartite.self-dimers.tsv`.
+`--dimer-self-filter` (and the saved key `dimer_self_filter`) is retired: it warns
+and is ignored.
+
+`--dimer-forbid-3prime-match N` (default 3) and `--dimer-forbid-3prime-mismatch W`
+(default 5) are hard sequence rules applied with either weight; 0 turns a rule off. A pair of
+primers in the same pool is forbidden if the last k bases of one are the exact
+reverse complement of the last k bases of the other for any k >= N, or with at
+most one mismatch for any k >= W (that is, a k-nt 3'-3' overlap is allowed f(k)
+mismatches before it is forbidden: none for N <= k < W, one for k >= W). A forbidden pair's
+edge weight is -1e6 cal/mol, and every selection objective first minimizes the
+number of forbidden pairs in the panel, before affected primers, binding or any
+other criterion. The search is heuristic, so a forbidden pair remains only if no
+rule-compliant combination was found; PDR expansion widens windows that still
+contain one. A candidate that breaks a rule
+with itself counts as a forbidden self pair. The final reports list any
+forbidden pair left in the panel (only when no alternative was found), and the
+dimer topology SVG outlines and labels forbidden pairs. These rules ignore
+stability: a 3-nt match is usually too weak to matter thermodynamically, but it
+is still excluded.
+
+`--dimer-weight best-structure` (experimental, for ablations; formerly `any`)
+weights each pair by libthal's most stable structure only, the behavior before
+the topology weight. Saved `.args` files with `dimer_weight = any` load as
+`best-structure` and therefore need `--experimental`.
+
+Each term is the minimum over the dimer temperature window. Every objective and
+cutoff uses dG_eff in place of dG_any, so `--dimer-bound-cutoff` applies to the
+weighted fraction. 3'-3' structures with more mismatches than the rules allow
+are weighted only through dG_one_end (L_lin). Pool-wide chaining by a third primer is not
+scored. Energies are cached separately for each weight setting.
+
+`--dimer-rounds` is retired: dimer refinement rounds were removed, and the flag
+and the saved key `dimer_rounds` warn and are ignored. Main selection uses
 `--dimer-iterations` proposals per restart (default 5000). To reproduce the former main-search budget,
 explicitly request `--dimer-restarts 4000`.
 
@@ -397,7 +474,8 @@ mode, `--off-target-seed-length`, `--off-target-max-adjacent-mismatches`,
 than `min-affected-primers` (with
 `--dimer-final-objective`, `--dimer-bad-percent`), `--dimer-start-prefix`, and the
 cutoff-landscape options (`--dimer-landscape-*`). The
-`site-variation` and `pair-binding` PDR objectives are standard.
+`pair-binding` and `coverage` PDR objectives are standard; `site-variation` is
+experimental.
 
 A setting counts as used when its final value differs from its default, so
 saved configurations are judged by content: rerunning a file that lists default
@@ -439,6 +517,13 @@ It does not control Primer3 enumeration.
 
 `--p3-weighted-keep-percent` is removed. Its legacy config key,
 `p3_weighted_keep_percent`, warns and is ignored; new saved files omit it.
+
+`--pair-keep-percent` and `--pair-min-return` are retired. The percentage was
+taken over all candidate pairs, including those below the relative floor, so
+the number kept depended on how many poor candidates Primer3 returned. Every
+pair passing `--pair-min-relative-bound` is now kept; `--pair-max-return N`
+(default 0, no cap) is an optional safety cap for very large PDRs. The flags and
+the saved keys `pair_keep_percent`/`pair_min_return` warn and are ignored.
 Other unknown options and keys remain errors, including removed panel-repair
 keys. See the [decision record](../OPTION_DECISIONS.md) and
 [option review](../OPTION_REVIEW.md).

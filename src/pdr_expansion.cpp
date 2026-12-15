@@ -1,6 +1,9 @@
 #include "pipeline.hpp"
 #include "pdr_layout.hpp"
 #include "run_log.hpp"
+#include <chrono>
+#include "panel_summary.hpp"
+#include "dimer_topology_report.hpp"
 
 namespace {
 using Interval = std::pair<int, int>;
@@ -44,7 +47,10 @@ std::string expansion_method(const Args& args) {
                                      : args.dimer_select;
 }
 
-std::vector<double> objective(const std::vector<PrimerResult>& panel, const Args& args, int pool) {
+// with_binding (min-affected-primers only): append the selection's tie-breaks, the
+// dimer-load band and min/mean pair binding, so binding rounds use the full tuple.
+std::vector<double> objective(const std::vector<PrimerResult>& panel, const Args& args, int pool,
+                              bool with_binding = false) {
     std::vector<const PrimerResult*> selected;
     for (const auto& p : panel) {
         if (p.pool == std::size_t(pool)) {
@@ -62,14 +68,19 @@ std::vector<double> objective(const std::vector<PrimerResult>& panel, const Args
     std::vector<double> edges;
     std::vector<bool> affected(primers.size(), false);
     const auto cutoff = args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff);
-    double severity = 0, sum = 0, bad = 0;
+    double severity = 0, sum = 0, bad = 0, load = 0, forbidden = 0;
+    const double load_conc = Thal::dna_conc_nM();
+    // q == p is the primer's self-dimer, counted once like a pair (as in the graph).
     for (std::size_t p = 0; p < primers.size(); ++p) {
-        for (std::size_t q = p + 1; q < primers.size(); ++q) {
+        for (std::size_t q = p; q < primers.size(); ++q) {
             const double dg = Thal::compute_dimer_worst_dg(primers[p], primers[q],
                                                            args.dimer_temp_min.value_or(args.temp),
                                                            args.dimer_temp_max.value_or(args.temp));
             edges.push_back(dg);
             sum += dg;
+            load += dimer_bound_fraction(dg, args.dimer_temp_min.value_or(args.temp), load_conc,
+                                         false);
+            forbidden += dg <= kForbiddenDimerDg / 2;
             if (dg < cutoff) {
                 affected[p] = affected[q] = true;
                 ++bad;
@@ -79,7 +90,23 @@ std::vector<double> objective(const std::vector<PrimerResult>& panel, const Args
     }
     const auto method = expansion_method(args);
     if (method == "min-affected-primers") {
-        return {-double(std::count(affected.begin(), affected.end(), true))};
+        // Same order as the selection: forbidden 3' matches, then affected primers.
+        std::vector<double> terms = {-forbidden,
+                                     -double(std::count(affected.begin(), affected.end(), true))};
+        if (with_binding) {
+            double bmin = 0, bsum = 0;
+            std::size_t scored = 0;
+            for (const auto* p : selected) {
+                if (p->msa.sequence_count) {
+                    bmin = scored ? std::min(bmin, p->msa.joint_bound_fraction)
+                                  : p->msa.joint_bound_fraction;
+                    bsum += p->msa.joint_bound_fraction;
+                    ++scored;
+                }
+            }
+            terms.insert(terms.end(), {-dimer_load_band(load), bmin, scored ? bsum / scored : 0});
+        }
+        return terms;
     }
     if (method == "min-affected-amplicons") {
         double count = 0;
@@ -122,7 +149,7 @@ std::vector<std::array<bool, 2>> minmax_expansion_targets(const std::vector<Prim
         double worst = std::numeric_limits<double>::infinity();
         std::vector<std::pair<std::size_t, std::size_t>> witnesses;
         for (std::size_t p = 0; p < sequences.size(); ++p) {
-            for (std::size_t q = p + 1; q < sequences.size(); ++q) {
+            for (std::size_t q = p; q < sequences.size(); ++q) {  // q == p: self-dimer
                 const auto dg = Thal::compute_dimer_worst_dg(
                     sequences[p], sequences[q], args.dimer_temp_min.value_or(args.temp),
                     args.dimer_temp_max.value_or(args.temp));
@@ -222,7 +249,14 @@ struct ExpansionPassResult {
     std::size_t added = 0;
 };
 
-static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& seed_prefix) {
+// forced_targets: widen exactly these PDR sides; otherwise the dimer targets.
+// binding_step: accept on the full selection tuple, not the dimer terms alone.
+// grow_only (binding search): widen the targets and commit the grown candidate pool and
+// windows without selecting; ctx.solution_primers is left for the caller to set.
+static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& seed_prefix,
+                                       const std::vector<std::array<bool, 2>>* forced_targets =
+                                           nullptr,
+                                       bool binding_step = false, bool grow_only = false) {
     if (ctx.args.pdr_search != "midpoint") {
         throw std::runtime_error("Expansion requires midpoint mode");
     }
@@ -240,7 +274,6 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
         ctx.args.dimer_temp_min.value_or(ctx.args.temp),
         ctx.args.dimer_temp_max.value_or(ctx.args.temp), prefix + ".before-expansion");
     save_solution(ctx.segments, original, prefix + ".before-expansion.bed");
-    save_coverage_report(ctx.segments, original, prefix + ".before-expansion");
     std::ofstream report(prefix + ".expansion.tsv");
     if (!report) {
         throw std::runtime_error("Cannot write expansion audit");
@@ -248,7 +281,9 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
     report << "# terminal_shift_tolerance_bp\t" << ctx.args.pdr_expansion_bases << '\n';
     const auto method = expansion_method(ctx.args);
     std::vector<std::array<bool, 2>> targets(original.size());
-    if (method == "min-max") {
+    if (forced_targets) {
+        targets = *forced_targets;
+    } else if (method == "min-max") {
         targets = minmax_expansion_targets(original, ctx.args);
     } else {
         for (std::size_t i = 0; i < original.size(); ++i) {
@@ -256,7 +291,8 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
                           !original[i].right.dimer_risk.partners.empty()};
         }
     }
-    report << "# expansion_objective\t" << method << '\n';
+    report << "# expansion_objective\t" << method << '\n'
+           << "# expansion_step\t" << (binding_step ? "binding" : "dimer") << '\n';
     if (method == "min-max") {
         for (int pool : {1, 2}) {
             report << std::setprecision(17) << "# pool_worst_dg_before\t" << pool << '\t'
@@ -303,6 +339,23 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
         }
     }
     const auto source_layouts = layouts;
+    // Source windows: the coverage figures draw PDRs and mark spans added by expansion.
+    {
+        std::ofstream source_windows(prefix + ".before-expansion.pdr-windows.tsv");
+        source_windows << "segment\ttarget\tleft_start\tleft_end\tright_start\tright_end\n";
+        for (std::size_t sid = 0; sid < layouts.size(); ++sid) {
+            for (std::size_t n = 0; n < layouts[sid].size(); ++n) {
+                const auto& w = layouts[sid][n];
+                source_windows << sid << '\t' << n << '\t' << w.left_start << '\t'
+                               << w.left_end << '\t' << w.right_start << '\t' << w.right_end
+                               << '\n';
+            }
+        }
+        if (!source_windows) {
+            throw std::runtime_error("Failed writing source PDR windows");
+        }
+    }
+    save_coverage_report(ctx.segments, original, prefix + ".before-expansion");
     for (std::size_t i = 0; i < original.size(); ++i) {
         expand_pdr_window(layouts[original[i].segment_id], layout_index[i], targets[i][0],
                           targets[i][1], ctx.args.pdr_expansion_bases,
@@ -461,92 +514,116 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
         report << "# preserved_existing_pairs\t" << i << '\t' << previous_pair_counts[i] << '\n';
         output.pairs_required = true;
     }
-    DimerStage selector;
-    selector.run(trial);
-    annotate_solution_dimers(trial.segments, trial.solution_primers,
-                             ctx.args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff),
-                             ctx.args.dimer_temp_min.value_or(ctx.args.temp),
-                             ctx.args.dimer_temp_max.value_or(ctx.args.temp),
-                             trial.args.output_file);
-    save_solution(trial.segments, trial.solution_primers, trial.args.output_file + ".bed");
-    save_coverage_report(trial.segments, trial.solution_primers, trial.args.output_file);
-    bool improved = false, nonworse = true;
-    for (int pool : {1, 2}) {
-        const auto before = objective(original, ctx.args, pool);
-        const auto after = objective(trial.solution_primers, ctx.args, pool);
-        improved |= after > before;
-        nonworse &= after >= before;
-        if (method == "min-max") {
-            report << std::setprecision(17) << "# pool_worst_dg_trial\t" << pool << '\t'
-                   << after.front() << '\n';
+    if (grow_only) {
+        // Keep only additions that survived the window and layout constraints above.
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < trial.filtered_primers.size(); ++i) {
+            kept += trial.filtered_primers[i].pairs.size() - previous_pair_counts[i];
         }
+        if (!kept) {
+            report << "# status\tno_new_pairs_after_constraints\n";
+            return {"no_new_pairs_after_constraints", 0};
+        }
+        for (std::size_t sid = 0; sid < layouts.size(); ++sid) {
+            const auto error = expanded_pdr_layout_error(
+                layouts[sid], ctx.segments[sid].tmpl.size(), ctx.args.len_fu, ctx.args.len_ru);
+            if (!error.empty()) {
+                report << "# status\trejected_combined_layout\n# layout_reason\t" << error
+                       << '\n';
+                return {"rejected_combined_layout", 0};
+            }
+        }
+        added = kept;
     }
-    bool valid =
-        expansion_layout_compatible(original, trial.solution_primers, ctx.args.pdr_expansion_bases);
-    std::string layout_reason = valid ? ""
-                                      : "internal coverage loss, terminal shift beyond expansion "
-                                        "budget, same-pool overlap or target identity";
-    for (const auto& p : trial.solution_primers) {
-        const auto interval = span(p);
-        const auto length = interval.second - interval.first;
-        if (!(length >= int(ctx.args.len_amp_min) && length <= int(ctx.args.len_amp) &&
-              interval.first >= 0 &&
-              interval.second <= int(ctx.segments[p.segment_id].tmpl.size()))) {
-            valid = false;
-            layout_reason = "selected product length or target boundary";
+    if (!grow_only) {
+        DimerStage selector;
+        selector.run(trial);
+        annotate_solution_dimers(trial.segments, trial.solution_primers,
+                                 ctx.args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff),
+                                 ctx.args.dimer_temp_min.value_or(ctx.args.temp),
+                                 ctx.args.dimer_temp_max.value_or(ctx.args.temp),
+                                 trial.args.output_file);
+        save_solution(trial.segments, trial.solution_primers, trial.args.output_file + ".bed");
+        save_coverage_report(trial.segments, trial.solution_primers, trial.args.output_file);
+        bool improved = false, nonworse = true;
+        for (int pool : {1, 2}) {
+            const auto before = objective(original, ctx.args, pool, binding_step);
+            const auto after = objective(trial.solution_primers, ctx.args, pool, binding_step);
+            improved |= after > before;
+            nonworse &= after >= before;
+            if (method == "min-max") {
+                report << std::setprecision(17) << "# pool_worst_dg_trial\t" << pool << '\t'
+                       << after.front() << '\n';
+            }
         }
-    }
-    for (std::size_t sid = 0; sid < layouts.size(); ++sid) {
-        const auto error = expanded_pdr_layout_error(layouts[sid], ctx.segments[sid].tmpl.size(),
-                                                     ctx.args.len_fu, ctx.args.len_ru);
-        if (!error.empty()) {
-            valid = false;
-            layout_reason = error;
+        bool valid =
+            expansion_layout_compatible(original, trial.solution_primers, ctx.args.pdr_expansion_bases);
+        std::string layout_reason = valid ? ""
+                                          : "internal coverage loss, terminal shift beyond expansion "
+                                            "budget, same-pool overlap or target identity";
+        for (const auto& p : trial.solution_primers) {
+            const auto interval = span(p);
+            const auto length = interval.second - interval.first;
+            if (!(length >= int(ctx.args.len_amp_min) && length <= int(ctx.args.len_amp) &&
+                  interval.first >= 0 &&
+                  interval.second <= int(ctx.segments[p.segment_id].tmpl.size()))) {
+                valid = false;
+                layout_reason = "selected product length or target boundary";
+            }
         }
-    }
-    for (std::size_t i = 0; i < trial.solution_primers.size(); ++i) {
-        const auto& p = trial.solution_primers[i];
-        const auto& w = layouts[p.segment_id][layout_index[i]];
-        if (!(p.left.start >= w.left_start && p.left.start + p.left.length <= w.left_end &&
-              p.right.start >= w.right_start && p.right.start + p.right.length <= w.right_end)) {
-            valid = false;
-            layout_reason = "selected primer outside validated expanded window";
+        for (std::size_t sid = 0; sid < layouts.size(); ++sid) {
+            const auto error = expanded_pdr_layout_error(layouts[sid], ctx.segments[sid].tmpl.size(),
+                                                         ctx.args.len_fu, ctx.args.len_ru);
+            if (!error.empty()) {
+                valid = false;
+                layout_reason = error;
+            }
         }
-    }
-    if (!valid || !nonworse || !improved) {
-        const std::string status =
-            !valid ? "rejected_combined_layout" : "retained_original_objective";
-        report << "# status\t" << status << '\n';
-        if (!valid) {
-            report << "# layout_reason\t" << layout_reason << '\n';
+        for (std::size_t i = 0; i < trial.solution_primers.size(); ++i) {
+            const auto& p = trial.solution_primers[i];
+            const auto& w = layouts[p.segment_id][layout_index[i]];
+            if (!(p.left.start >= w.left_start && p.left.start + p.left.length <= w.left_end &&
+                  p.right.start >= w.right_start && p.right.start + p.right.length <= w.right_end)) {
+                valid = false;
+                layout_reason = "selected primer outside validated expanded window";
+            }
         }
-        return {status, added};
-    }
-    // Preserve old graph/method exports and promote the new graph family.
-    const auto directory =
-        fs::path(prefix).parent_path().empty() ? fs::path(".") : fs::path(prefix).parent_path();
-    const auto old_name = fs::path(prefix).filename().string();
-    std::vector<fs::path> files;
-    for (const auto& entry : fs::directory_iterator(directory)) {
-        if (entry.is_regular_file() &&
-            entry.path().filename().string().find(old_name + ".expanded.pool") == 0) {
-            files.push_back(entry.path());
+        if (!valid || !nonworse || !improved) {
+            const std::string status =
+                !valid ? "rejected_combined_layout" : "retained_original_objective";
+            report << "# status\t" << status << '\n';
+            if (!valid) {
+                report << "# layout_reason\t" << layout_reason << '\n';
+            }
+            return {status, added};
         }
-    }
-    for (const auto& source : files) {
-        const auto tail = source.filename().string().substr((old_name + ".expanded").size());
-        if (!ctx.args.dimer_landscape_points && tail.find(".landscape.") != std::string::npos) {
-            continue;
+        // Preserve old graph/method exports and promote the new graph family.
+        const auto directory =
+            fs::path(prefix).parent_path().empty() ? fs::path(".") : fs::path(prefix).parent_path();
+        const auto old_name = fs::path(prefix).filename().string();
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(directory)) {
+            if (entry.is_regular_file() &&
+                entry.path().filename().string().find(old_name + ".expanded.pool") == 0) {
+                files.push_back(entry.path());
+            }
         }
-        const auto target = fs::path(prefix + tail);
-        if (fs::exists(target)) {
-            fs::copy_file(target, prefix + ".before-expansion" + tail,
-                          fs::copy_options::overwrite_existing);
+        for (const auto& source : files) {
+            const auto tail = source.filename().string().substr((old_name + ".expanded").size());
+            if (!ctx.args.dimer_landscape_points && tail.find(".landscape.") != std::string::npos) {
+                continue;
+            }
+            const auto target = fs::path(prefix + tail);
+            if (fs::exists(target)) {
+                fs::copy_file(target, prefix + ".before-expansion" + tail,
+                              fs::copy_options::overwrite_existing);
+            }
+            fs::copy_file(source, target, fs::copy_options::overwrite_existing);
         }
-        fs::copy_file(source, target, fs::copy_options::overwrite_existing);
     }
     ctx.filtered_primers = std::move(trial.filtered_primers);
-    if (ctx.args.dimer_landscape_points && fs::exists(prefix + ".expanded.landscape.svg")) {
+    if (!grow_only && ctx.args.dimer_landscape_points &&
+        fs::exists(prefix + ".expanded.landscape.svg")) {
         if (fs::exists(prefix + ".landscape.svg")) {
             fs::copy_file(prefix + ".landscape.svg", prefix + ".before-expansion.landscape.svg",
                           fs::copy_options::overwrite_existing);
@@ -554,7 +631,9 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
         fs::copy_file(prefix + ".expanded.landscape.svg", prefix + ".landscape.svg",
                       fs::copy_options::overwrite_existing);
     }
-    ctx.solution_primers = std::move(trial.solution_primers);
+    if (!grow_only) {
+        ctx.solution_primers = std::move(trial.solution_primers);
+    }
     std::ofstream windows(prefix + ".pdr-windows.tsv");
     windows << "segment\ttarget\tleft_start\tleft_end\tright_start\tright_end\n";
     for (std::size_t sid = 0; sid < layouts.size(); ++sid) {
@@ -593,21 +672,23 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
             throw std::runtime_error("Cannot write expanded MSA scores");
         }
         msa << "rank\tleft_start\tright_start\tleft_reference_sequence\tright_reference_sequence"
-            << "\tjoint_coverage\tjoint_perfect_match\tjoint_3prime_match\tjoint_bound_"
+            << "\tjoint_coverage\tjoint_3prime_match\tjoint_bound_"
                "fraction\tbinding_temperature_c\tbinding_concentration_nM\tunknown_fraction\tmsa_"
-               "sequences\tkept\tretention_reason\tjoint_coverage_score\n";
+               "sequences\tkept\tretention_reason\tjoint_coverage_score"
+               "\tleft_bound_fraction\tright_bound_fraction\n";
         std::size_t rank = 0;
         for (const auto& pair : po.pairs) {
             const auto& m = pair.msa;
             msa << std::setprecision(17) << ++rank << '\t' << pair.left.start << '\t'
                 << pair.right.start << '\t' << pair.left.seq << '\t' << pair.right.seq << '\t'
-                << m.joint_coverage << '\t' << m.joint_perfect_match << '\t' << m.joint_3prime_match
+                << m.joint_coverage << '\t' << m.joint_3prime_match
                 << '\t' << m.joint_bound_fraction << '\t' << m.binding_temperature_c << '\t'
                 << m.binding_concentration_nM << '\t' << m.unknown_fraction << '\t'
                 << m.sequence_count << "\t1\t"
                 << (rank <= previous_pair_counts[output_index] ? "kept_from_previous_candidate_set"
                                                                : "kept_expansion_addition")
-                << '\t' << m.joint_coverage_score << '\n';
+                << '\t' << m.joint_coverage_score << '\t' << m.left_bound_fraction << '\t'
+                << m.right_bound_fraction << '\n';
         }
     }
     for (std::size_t sid = 0; sid < ctx.segments.size(); ++sid) {
@@ -633,16 +714,18 @@ static ExpansionPassResult expand_once(PipelineContext& ctx, const std::string& 
             }
         }
     }
-    report << "# status\taccepted\n# added_filtered_pairs\t" << added << '\n';
-    return {"accepted", added};
+    const std::string status = grow_only ? "grown" : "accepted";
+    report << "# status\t" << status << "\n# added_filtered_pairs\t" << added << '\n';
+    return {status, added};
 }
 
 namespace {
 std::array<std::size_t, 2> affected_counts(const PipelineContext& ctx) {
     auto args = ctx.args;
     args.dimer_select = "min-affected-primers";
-    return {std::size_t(-objective(ctx.solution_primers, args, 1).front()),
-            std::size_t(-objective(ctx.solution_primers, args, 2).front())};
+    // Terms are (-forbidden, -affected): report the affected-primer count.
+    return {std::size_t(-objective(ctx.solution_primers, args, 1).at(1)),
+            std::size_t(-objective(ctx.solution_primers, args, 2).at(1))};
 }
 
 void save_panel(PipelineContext& ctx, const std::string& prefix) {
@@ -688,6 +771,127 @@ void promote_round(const std::string& round_prefix, const std::string& prefix) {
         fs::copy_file(source, target, fs::copy_options::overwrite_existing);
     }
 }
+
+// Candidate pool at relative binding floor tau: in each PDR keep the pairs whose joint
+// bound fraction is >= tau x the best pair in that PDR (the --pair-min-relative-bound
+// rule, applied to the merged pool so expansion can raise the best). The best pair
+// always passes, so no PDR is emptied. Oligos left without a pair are dropped.
+std::vector<PrimerOutput> filter_relative(const std::vector<PrimerOutput>& pool, double tau) {
+    auto filtered = pool;
+    for (auto& output : filtered) {
+        double best = 0;
+        for (const auto& pair : output.pairs) {
+            best = std::max(best, pair.msa.joint_bound_fraction);
+        }
+        const double cutoff = tau * best;
+        output.pairs.erase(std::remove_if(output.pairs.begin(), output.pairs.end(),
+                                          [cutoff](const PrimerResult& pair) {
+                                              return !(pair.msa.joint_bound_fraction > 0 &&
+                                                       pair.msa.joint_bound_fraction >= cutoff);
+                                          }),
+                           output.pairs.end());
+        auto used = [&](const Oligo& oligo, bool right) {
+            return std::any_of(output.pairs.begin(), output.pairs.end(),
+                               [&](const PrimerResult& pair) {
+                                   return same_oligo(right ? pair.right : pair.left, oligo);
+                               });
+        };
+        output.left_oligos.erase(std::remove_if(output.left_oligos.begin(),
+                                                output.left_oligos.end(),
+                                                [&](const Oligo& o) { return !used(o, false); }),
+                                 output.left_oligos.end());
+        output.right_oligos.erase(std::remove_if(output.right_oligos.begin(),
+                                                 output.right_oligos.end(),
+                                                 [&](const Oligo& o) { return !used(o, true); }),
+                                  output.right_oligos.end());
+        output.pairs_required = true;
+    }
+    return filtered;
+}
+
+// Forbidden 3' pairs and affected primers, summed over both pools.
+std::array<std::size_t, 2> panel_terms(const std::vector<PrimerResult>& panel,
+                                       const Args& base) {
+    auto args = base;
+    args.dimer_select = "min-affected-primers";
+    std::array<std::size_t, 2> terms{0, 0};
+    for (int pool : {1, 2}) {
+        const auto t = objective(panel, args, pool);
+        if (t.size() >= 2) {
+            terms[0] += std::size_t(-t[0]);
+            terms[1] += std::size_t(-t[1]);
+        }
+    }
+    return terms;
+}
+
+struct BindingProbe {
+    bool clean = false;
+    std::size_t forbidden = 0, affected = 0, pairs = 0;
+    double binding_min = 0, binding_mean = 0;
+    std::vector<PrimerResult> panel;
+};
+
+// Select a panel from the pool filtered at tau. Clean: no forbidden pair, no affected
+// primer, and the layout keeps the reference panel's interior coverage (terminal
+// slack --pdr-expansion-bases), with no same-pool overlap.
+BindingProbe probe_binding(const PipelineContext& ctx, double tau,
+                           const std::vector<PrimerResult>& reference,
+                           const std::string& out_prefix) {
+    PipelineContext trial = ctx;
+    trial.filtered_primers = filter_relative(ctx.filtered_primers, tau);
+    trial.solution_primers.clear();
+    trial.args.dimer_start_prefix.clear(); // Filtering changes candidate indices.
+    trial.args.output_file = out_prefix;
+    BindingProbe result;
+    for (const auto& output : trial.filtered_primers) {
+        result.pairs += output.pairs.size();
+    }
+    DimerStage selector;
+    selector.run(trial);
+    annotate_solution_dimers(trial.segments, trial.solution_primers,
+                             ctx.args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff),
+                             ctx.args.dimer_temp_min.value_or(ctx.args.temp),
+                             ctx.args.dimer_temp_max.value_or(ctx.args.temp), out_prefix);
+    result.panel = std::move(trial.solution_primers);
+    const auto terms = panel_terms(result.panel, ctx.args);
+    result.forbidden = terms[0];
+    result.affected = terms[1];
+    double sum = 0;
+    std::size_t n = 0;
+    result.binding_min = 1;
+    for (const auto& p : result.panel) {
+        if (p.msa.sequence_count) {
+            result.binding_min = std::min(result.binding_min, p.msa.joint_bound_fraction);
+            sum += p.msa.joint_bound_fraction;
+            ++n;
+        }
+    }
+    result.binding_min = n ? result.binding_min : 0;
+    result.binding_mean = n ? sum / n : 0;
+    result.clean = result.forbidden == 0 && result.affected == 0 &&
+                   result.panel.size() == reference.size() &&
+                   expansion_layout_compatible(reference, result.panel,
+                                               ctx.args.pdr_expansion_bases);
+    return result;
+}
+
+// Copy a selection's graph exports (<src>.pool*, <src>.landscape.svg) to <dst>.
+void copy_graph_files(const std::string& src, const std::string& dst) {
+    const auto directory =
+        fs::path(src).parent_path().empty() ? fs::path(".") : fs::path(src).parent_path();
+    const auto name = fs::path(src).filename().string();
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        const auto file = entry.path().filename().string();
+        if (!entry.is_regular_file() || file.find(name + ".") != 0) {
+            continue;
+        }
+        const auto tail = file.substr(name.size());
+        if (tail.find(".pool") == 0 || tail == ".landscape.svg") {
+            fs::copy_file(entry.path(), dst + tail, fs::copy_options::overwrite_existing);
+        }
+    }
+}
 } // namespace
 
 void PDRExpansionStage::run(PipelineContext& ctx) {
@@ -696,96 +900,360 @@ void PDRExpansionStage::run(PipelineContext& ctx) {
         throw std::runtime_error("--pdr-expansion-rounds must be in 1..5");
     }
     const auto prefix = ctx.args.output_file;
-    if (limit > 1) {
-        save_panel(ctx, prefix + ".before-expansion");
-    }
+    const bool minmax = expansion_method(ctx.args) == "min-max";
+    // Binding rounds need the selection's binding tie-break (min-affected-primers).
+    const std::size_t binding_limit =
+        expansion_method(ctx.args) == "min-affected-primers" ? ctx.args.pdr_expansion_binding_rounds
+                                                              : 0;
+    const std::size_t total_limit = limit + binding_limit;
+    // The panel and layout before the stage, for <prefix>.expansion-changes.svg.
+    const auto panel_before = ctx.solution_primers;
+    const auto segments_before = ctx.segments;
     std::ofstream audit(prefix + ".expansion-rounds.tsv");
     if (!audit) {
         throw std::runtime_error("Cannot write expansion-round audit");
     }
-    const bool minmax = expansion_method(ctx.args) == "min-max";
+    // Inner runs (Primer3 on widened windows, selections) go here, not to the console.
+    const auto details = prefix + ".expansion-details.log";
+    std::ofstream(details, std::ios::trunc).close();
+    if (total_limit > 1) {
+        QuietScope quiet(details);
+        save_panel(ctx, prefix + ".before-expansion");
+    }
     auto worst_energies = [&]() {
         auto args = ctx.args;
         args.dimer_select = "min-max";
         return std::array<double, 2>{objective(ctx.solution_primers, args, 1).front(),
                                      objective(ctx.solution_primers, args, 2).front()};
     };
+    // Min / mean pair binding over both pools, for the binding-round log lines.
+    auto binding_text = [&]() {
+        double bmin = 1, bsum = 0;
+        std::size_t n = 0;
+        for (const auto& p : ctx.solution_primers) {
+            if (p.msa.sequence_count) {
+                bmin = std::min(bmin, p.msa.joint_bound_fraction);
+                bsum += p.msa.joint_bound_fraction;
+                ++n;
+            }
+        }
+        std::ostringstream text;
+        text << std::fixed << std::setprecision(3) << (n ? bmin : 0) << "/"
+             << (n ? bsum / n : 0);
+        return text.str();
+    };
     audit << "round\tstatus\tpool1_before\tpool2_before\tpool1_after\tpool2_after\tadded_filtered_"
              "pairs\tprefix"
           << "\texpansion_objective\tpool1_worst_dg_before\tpool2_worst_dg_before\tpool1_worst_dg_"
-             "after\tpool2_worst_dg_after\n";
+             "after\tpool2_worst_dg_after\tstep\ttarget\n";
     std::string seed_prefix = prefix, last_accepted, last_attempt;
     std::string stop_reason = "round_limit";
-    std::size_t completed = 0, accepted = 0;
+    std::size_t completed = 0, accepted = 0, round = 0;
+    double binding_tau = -1; // Final relative binding floor; < 0 when the search is off.
+    // One expansion pass; returns its status. target: amplicon index (binding) or -1.
+    auto pass = [&](const std::string& step, const std::vector<std::array<bool, 2>>* targets,
+                    long target, const std::string& label) {
+        ++round;
+        const auto round_prefix =
+            total_limit == 1 ? prefix : prefix + ".round" + std::to_string(round);
+        RunLogBlock block("PDR expansion round " + std::to_string(round) + "/" +
+                          std::to_string(total_limit) + " (" + label + ")");
+        const auto before = affected_counts(ctx);
+        const auto worst_before = worst_energies();
+        const auto binding_before = binding_text();
+        ctx.args.output_file = round_prefix;
+        const auto result = [&] {
+            QuietScope quiet(details);
+            return expand_once(ctx, seed_prefix, targets, step == "binding");
+        }();
+        const auto after = affected_counts(ctx);
+        const auto worst_after = worst_energies();
+        ++completed;
+        last_attempt = round_prefix;
+        if (total_limit > 1) {
+            QuietScope quiet(details);
+            save_panel(ctx, round_prefix);
+        }
+        audit << round << '\t' << result.status << '\t' << before[0] << '\t' << before[1] << '\t'
+              << after[0] << '\t' << after[1] << '\t' << result.added << '\t' << round_prefix
+              << '\t' << expansion_method(ctx.args) << std::setprecision(17) << '\t'
+              << worst_before[0] << '\t' << worst_before[1] << '\t' << worst_after[0] << '\t'
+              << worst_after[1] << '\t' << step << '\t'
+              << (target < 0 ? std::string(".") : std::to_string(target)) << '\n';
+        audit.flush();
+        if (minmax) {
+            block.complete(result.status + "; worst dG (cal/mol), pool 1 " +
+                           std::to_string(worst_before[0]) + " -> " +
+                           std::to_string(worst_after[0]) + "; pool 2 " +
+                           std::to_string(worst_before[1]) + " -> " +
+                           std::to_string(worst_after[1]));
+        } else {
+            block.complete(result.status + "; affected primers " +
+                           std::to_string(before[0] + before[1]) + " -> " +
+                           std::to_string(after[0] + after[1]) +
+                           (step == "binding"
+                                ? "; pair binding min/mean " + binding_before + " -> " +
+                                      binding_text()
+                                : std::string()));
+        }
+        if (result.status == "accepted") {
+            ++accepted;
+            last_accepted = round_prefix;
+            seed_prefix = round_prefix;
+        }
+        return result.status;
+    };
     try {
-        for (std::size_t round = 1; round <= limit; ++round) {
-            const auto round_prefix =
-                limit == 1 ? prefix : prefix + ".round" + std::to_string(round);
-            RunLogBlock block("PDR expansion round " + std::to_string(round) + "/" +
-                              std::to_string(limit));
-            const auto before = affected_counts(ctx);
-            const auto worst_before = worst_energies();
-            ctx.args.output_file = round_prefix;
-            const auto result = expand_once(ctx, seed_prefix);
+        // Phase 1: widen PDRs of primers past the dimer cutoff. Accepted on the dimer
+        // terms alone, so binding may be relaxed to reach an acceptable dimer panel.
+        for (std::size_t r = 1; r <= limit; ++r) {
+            if (!minmax) {
+                const auto counts = affected_counts(ctx);
+                if (counts[0] + counts[1] == 0 && r > 1) {
+                    stop_reason = "no_affected_primers";
+                    break;
+                }
+            }
+            const auto status = pass("dimer", nullptr, -1, "dimer");
             const auto after = affected_counts(ctx);
-            const auto worst_after = worst_energies();
-            ++completed;
-            last_attempt = round_prefix;
-            if (limit > 1) {
-                save_panel(ctx, round_prefix);
-            }
-            audit << round << '\t' << result.status << '\t' << before[0] << '\t' << before[1]
-                  << '\t' << after[0] << '\t' << after[1] << '\t' << result.added << '\t'
-                  << round_prefix << '\t' << expansion_method(ctx.args) << std::setprecision(17)
-                  << '\t' << worst_before[0] << '\t' << worst_before[1] << '\t' << worst_after[0]
-                  << '\t' << worst_after[1] << '\n';
-            audit.flush();
-            if (minmax) {
-                block.complete(result.status + "; worst dG (cal/mol), pool 1 " +
-                               std::to_string(worst_before[0]) + " -> " +
-                               std::to_string(worst_after[0]) + "; pool 2 " +
-                               std::to_string(worst_before[1]) + " -> " +
-                               std::to_string(worst_after[1]));
-            } else {
-                block.complete(result.status + "; affected primers " +
-                               std::to_string(before[0] + before[1]) + " -> " +
-                               std::to_string(after[0] + after[1]));
-            }
-            if (result.status == "accepted") {
-                ++accepted;
-                last_accepted = round_prefix;
-                seed_prefix = round_prefix;
-            }
             if (!minmax && after[0] + after[1] == 0) {
                 stop_reason = "no_affected_primers";
                 break;
             }
-            if (result.status != "accepted") {
-                stop_reason = result.status;
+            if (status != "accepted") {
+                stop_reason = status;
                 break;
             }
+        }
+        // Phase 2 (binding), only once the dimer cutoff is met. Binary-search the largest
+        // relative binding floor tau (pairs >= tau x the best pair in their PDR, from
+        // --pair-min-relative-bound up to 1) whose filtered pool still gives a clean panel.
+        // The pool is fixed within a search, so with an exact selection feasibility is
+        // monotone in tau. Then widen the PDRs of primers affected at tau_best + resolution
+        // and search again; stop when a search gains nothing (the last expansion is
+        // undone), tau reaches 1, a widening adds nothing, or the rounds run out.
+        if (binding_limit > 0) {
+            const double tau0 = ctx.args.pair_bound_relative_min;
+            const double resolution = ctx.args.pdr_expansion_binding_resolution;
+            const auto phase1_attempt = last_attempt;
+            const auto start_terms = panel_terms(ctx.solution_primers, ctx.args);
+            std::ofstream search(prefix + ".binding-search.tsv");
+            if (!search) {
+                throw std::runtime_error("Cannot write binding-search audit");
+            }
+            search << "search\ttau\tclean\tforbidden\taffected\tbinding_min\tbinding_mean"
+                      "\tcandidate_pairs\tprobe\n";
+            const auto try_prefix = prefix + ".binding-try";
+            const auto lo_prefix = prefix + ".binding-lo";
+            const auto best_prefix = prefix + ".binding-best";
+            std::string trace; // "0.750+ 0.875- ..." for the current search
+            auto probe = [&](std::size_t t, double tau, const std::vector<PrimerResult>& ref,
+                             const std::string& kind) {
+                BindingProbe r;
+                {
+                    QuietScope quiet(details);
+                    r = probe_binding(ctx, tau, ref, try_prefix);
+                }
+                search << t << '\t' << std::setprecision(6) << tau << '\t' << r.clean << '\t'
+                       << r.forbidden << '\t' << r.affected << '\t' << r.binding_min << '\t'
+                       << r.binding_mean << '\t' << r.pairs << '\t' << kind << '\n';
+                search.flush();
+                if (kind == "search") {
+                    std::ostringstream item;
+                    item << std::fixed << std::setprecision(3) << tau << (r.clean ? "+" : "-");
+                    trace += (trace.empty() ? "" : " ") + item.str();
+                }
+                return r;
+            };
+            auto pool_pairs = [&]() {
+                std::size_t n = 0;
+                for (const auto& output : ctx.filtered_primers) {
+                    n += output.pairs.size();
+                }
+                return n;
+            };
+            auto binding_of = [](const std::vector<PrimerResult>& panel) {
+                double bmin = 1, bsum = 0;
+                std::size_t n = 0;
+                for (const auto& p : panel) {
+                    if (p.msa.sequence_count) {
+                        bmin = std::min(bmin, p.msa.joint_bound_fraction);
+                        bsum += p.msa.joint_bound_fraction;
+                        ++n;
+                    }
+                }
+                std::ostringstream text;
+                text << std::fixed << std::setprecision(3) << (n ? bmin : 0) << "/"
+                     << (n ? bsum / n : 0);
+                return text.str();
+            };
+            std::cout << "Binding search: tau0 " << tau0 << ", resolution " << resolution
+                      << ", up to " << binding_limit << " widenings; probe details in "
+                      << details << " and " << prefix << ".binding-search.tsv\n";
+            double tau_best = tau0;
+            if (start_terms[0] + start_terms[1] > 0) {
+                stop_reason = "binding_skipped_dimer_cutoff_not_met";
+            } else {
+                auto best_panel = ctx.solution_primers;
+                auto best_pool = ctx.filtered_primers;
+                auto best_segments = ctx.segments;
+                std::string best_round, pool_round;
+                bool have_best_graph = false;
+                stop_reason = "round_limit";
+                for (std::size_t t = 0;; ++t) {
+                    double lo = tau0, hi = 1.0;
+                    bool found = false;
+                    std::vector<PrimerResult> lo_panel;
+                    trace.clear();
+                    RunLogBlock search_block("Binding search " + std::to_string(t) + " (" +
+                                             std::to_string(pool_pairs()) + " candidate pairs)");
+                    while (hi - lo > resolution) {
+                        const double tau = 0.5 * (lo + hi);
+                        auto r = probe(t, tau, best_panel, "search");
+                        if (r.clean) {
+                            lo = tau;
+                            lo_panel = std::move(r.panel);
+                            found = true;
+                            copy_graph_files(try_prefix, lo_prefix);
+                        } else {
+                            hi = tau;
+                        }
+                    }
+                    {
+                        std::ostringstream summary;
+                        summary << "probes " << trace << " (+ clean, - not); ";
+                        if (found && lo > tau_best) {
+                            summary << std::fixed << std::setprecision(3) << "tau " << tau_best
+                                    << " -> " << lo << ", pair binding min/mean "
+                                    << binding_of(lo_panel);
+                        } else {
+                            summary << "no gain over tau " << std::fixed << std::setprecision(3)
+                                    << tau_best << (t > 0 ? "; widening undone" : "");
+                        }
+                        search_block.complete(summary.str());
+                    }
+                    if (!found || lo <= tau_best) {
+                        if (t > 0) {
+                            // The last widening did not help: return to the best pool.
+                            ctx.filtered_primers = best_pool;
+                            ctx.segments = best_segments;
+                            last_attempt = best_round.empty() ? phase1_attempt : best_round;
+                        }
+                        stop_reason = t == 0 ? "binding_no_gain" : "binding_expansion_no_gain";
+                        break;
+                    }
+                    tau_best = lo;
+                    best_panel = lo_panel;
+                    best_pool = ctx.filtered_primers;
+                    best_segments = ctx.segments;
+                    if (!pool_round.empty()) {
+                        best_round = pool_round;
+                        last_accepted = pool_round;
+                        ++accepted;
+                    }
+                    copy_graph_files(lo_prefix, best_prefix);
+                    have_best_graph = true;
+                    if (tau_best >= 1.0 - resolution) {
+                        stop_reason = "binding_ceiling";
+                        break;
+                    }
+                    if (t == binding_limit) {
+                        stop_reason = "round_limit";
+                        break;
+                    }
+                    // Widen the PDRs of the primers that block the next step up.
+                    auto blocked =
+                        probe(t, std::min(1.0, tau_best + resolution), best_panel, "blocking");
+                    if (blocked.clean) {
+                        // Only possible if the selection is not exact (monotonicity broken).
+                        tau_best = std::min(1.0, tau_best + resolution);
+                        best_panel = std::move(blocked.panel);
+                        copy_graph_files(try_prefix, best_prefix);
+                        stop_reason = "binding_nonmonotone_probe";
+                        break;
+                    }
+                    ++round;
+                    const auto round_prefix = prefix + ".round" + std::to_string(round);
+                    std::ostringstream widen_title;
+                    widen_title << "PDR expansion round " << round << " (binding: widen PDRs of "
+                                << blocked.affected << " primers affected at tau " << std::fixed
+                                << std::setprecision(3) << std::min(1.0, tau_best + resolution)
+                                << ")";
+                    RunLogBlock block(widen_title.str());
+                    ctx.solution_primers = blocked.panel; // Targets: its affected primers.
+                    ctx.args.output_file = round_prefix;
+                    const auto worst = worst_energies();
+                    const auto before = affected_counts(ctx);
+                    const auto result = [&] {
+                        QuietScope quiet(details);
+                        return expand_once(ctx, seed_prefix, nullptr, false, true);
+                    }();
+                    ctx.args.output_file = prefix;
+                    ctx.solution_primers = best_panel;
+                    ++completed;
+                    last_attempt = round_prefix;
+                    audit << round << '\t' << result.status << '\t' << before[0] << '\t'
+                          << before[1] << '\t' << '.' << '\t' << '.' << '\t' << result.added << '\t'
+                          << round_prefix << '\t' << expansion_method(ctx.args)
+                          << std::setprecision(17) << '\t' << worst[0] << '\t' << worst[1]
+                          << "\t.\t.\tbinding\t.\n";
+                    audit.flush();
+                    block.complete(result.status + "; " + std::to_string(result.added) +
+                                   " candidate pairs added");
+                    if (result.status != "grown") {
+                        last_attempt = best_round.empty() ? phase1_attempt : best_round;
+                        stop_reason = "binding_" + result.status;
+                        break;
+                    }
+                    pool_round = round_prefix;
+                }
+                ctx.solution_primers = best_panel;
+                ctx.filtered_primers = best_pool;
+                ctx.segments = best_segments;
+                if (!have_best_graph) {
+                    tau_best = tau0;
+                }
+            }
+            search << "# tau0\t" << tau0 << "\n# resolution\t" << resolution << "\n# tau_best\t"
+                   << tau_best << "\n# stop_reason\t" << stop_reason << '\n';
+            search.close();
+            std::cout << "Binding search: tau " << tau0 << " -> " << tau_best << " ("
+                      << stop_reason << "); pair binding min/mean "
+                      << binding_of(ctx.solution_primers) << "\n";
+            binding_tau = tau_best;
         }
     } catch (...) {
         ctx.args.output_file = prefix;
         throw;
     }
     ctx.args.output_file = prefix;
-    if (limit > 1) {
+    if (total_limit > 1) {
         promote_round(last_accepted.empty() ? last_attempt : last_accepted, prefix);
     }
-    audit << "# requested_rounds\t" << limit << "\n# completed_rounds\t" << completed
-          << "\n# accepted_rounds\t" << accepted << "\n# stop_reason\t" << stop_reason << '\n';
+    if (binding_tau > ctx.args.pair_bound_relative_min) {
+        promote_round(prefix + ".binding-best", prefix); // Graph files of the final selection.
+    }
+    audit << "# requested_rounds\t" << limit << "\n# requested_binding_rounds\t" << binding_limit
+          << "\n# completed_rounds\t" << completed << "\n# accepted_rounds\t" << accepted
+          << "\n# stop_reason\t" << stop_reason << '\n';
+    if (binding_tau >= 0) {
+        audit << "# binding_tau\t" << binding_tau << '\n';
+    }
     audit.close();
     if (!audit) {
         throw std::runtime_error("Failed writing expansion-round audit");
     }
+    write_expansion_changes_svg(prefix, ctx.args, segments_before, ctx.segments, panel_before,
+                                ctx.solution_primers);
     std::ofstream report(prefix + ".expansion.tsv", std::ios::app);
-    report << "# requested_rounds\t" << limit << "\n# completed_rounds\t" << completed
-           << "\n# accepted_rounds\t" << accepted << "\n# stop_reason\t" << stop_reason << '\n';
+    report << "# requested_rounds\t" << limit << "\n# requested_binding_rounds\t" << binding_limit
+           << "\n# completed_rounds\t" << completed << "\n# accepted_rounds\t" << accepted
+           << "\n# stop_reason\t" << stop_reason << '\n';
     report.close();
     if (!report) {
         throw std::runtime_error("Failed updating expansion audit");
     }
-    std::cout << "PDR expansion: " << completed << "/" << limit << " rounds, " << accepted
+    std::cout << "PDR expansion: " << completed << "/" << total_limit << " rounds (" << limit
+              << " dimer, " << binding_limit << " binding), " << accepted
               << " accepted; stopped: " << stop_reason << '\n';
 }

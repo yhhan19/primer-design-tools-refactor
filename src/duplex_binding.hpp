@@ -73,3 +73,24 @@ inline DuplexBindingResult duplex_binding_from_dg(double dg, double temperature_
     }
     return result;
 }
+
+// Inverse of duplex_binding_from_dg for a heterodimer: the standard association
+// free energy (cal/mol, 1 M standard state) at which the limiting strand is
+// `fraction` bound. The mapping is one-to-one: of the quadratic's two roots only
+// one lies in [0, min(c1, c2)], and fraction bound strictly decreases with dG.
+inline double dg_for_fraction_bound(double fraction, double temperature_c, double c1_nM,
+                                    double c2_nM) {
+    if (!std::isfinite(fraction) || fraction <= 0 || fraction >= 1 ||
+        !std::isfinite(temperature_c) || temperature_c <= -273.15 || !std::isfinite(c1_nM) ||
+        !std::isfinite(c2_nM) || c1_nM <= 0 || c2_nM <= 0) {
+        throw std::invalid_argument("Fraction bound must be in (0,1), with finite T > -273.15 C "
+                                    "and positive finite concentrations");
+    }
+    const double small = std::min(c1_nM, c2_nM) * 1e-9;
+    const double large = std::max(c1_nM, c2_nM) * 1e-9;
+    const double duplex = fraction * small;
+    // K = [D] / ([A][B]) in 1/M; logs keep fractions near 0 or 1 accurate.
+    const double log_k =
+        std::log(duplex) - (std::log(small) + std::log1p(-fraction)) - std::log(large - duplex);
+    return -1.9872 * (temperature_c + 273.15) * log_k;
+}

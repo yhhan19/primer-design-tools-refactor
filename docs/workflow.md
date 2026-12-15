@@ -236,8 +236,42 @@ The default remains one pass. To try up to five cumulative passes:
   --dimer-dg-cutoff "$cutoff" --pdr-expansion-rounds 5
 ```
 
-The args-file key is `pdr_expansion_rounds = 5`. This is separate from
-`--dimer-rounds`, which still accepts only 1 and does not control PDR expansion.
+The args-file key is `pdr_expansion_rounds = 5`. (The retired `--dimer-rounds`
+never controlled PDR expansion; it is now ignored.)
+
+### Binding search
+
+Dimer rounds widen PDRs to bring primers under the dimer cutoff and are accepted on
+the dimer terms alone (forbidden 3' matches, then affected primers), so template
+binding may be relaxed to reach an acceptable dimer panel. The binding search runs
+only once that panel is clean, and uses the headroom under the cutoff to raise
+binding:
+
+1. Binary-search the largest relative binding floor tau, from
+   `--pair-min-relative-bound` up to 1, for which the candidate pool filtered at tau
+   (each PDR keeps pairs with joint bound fraction >= tau x its best pair) still gives
+   a clean panel: no forbidden pair, no affected primer, layout unchanged. The pool is
+   fixed during a search, so with an exact selection feasibility is monotone in tau.
+2. Select at tau_best + resolution and widen the PDRs of the primers that are
+   affected there (the dimer conflicts blocking the next step up), then search again.
+3. Stop when a search gains nothing (that widening is undone), tau reaches 1, a
+   widening adds no candidates, or `--pdr-expansion-binding-rounds` widenings are used.
+
+```bash
+./bin/dpro -i "$targets" -o "$out/binding" --pdr-expansion-binding-rounds 3 \
+  --pdr-expansion-binding-resolution 0.05
+```
+
+The args-file keys are `pdr_expansion_binding_rounds` and
+`pdr_expansion_binding_resolution`. `<prefix>.binding-search.tsv` records every
+probe (search number, tau, clean, forbidden, affected, min/mean pair binding,
+candidate pairs) and ends with `tau0`, `resolution`, `tau_best` and the stop reason;
+`.expansion-rounds.tsv` records each widening with `step` `binding` and ends with
+`binding_tau`. The console shows one line per binding search (its probes as
+`tau+`/`tau-` for clean/not clean, and the tau gain) and one per widening; the
+inner runs are written to `<prefix>.expansion-details.log`. Since expansion can raise a PDR's best pair, tau is relative to the
+widened PDR; report the selected pairs' absolute bound fractions alongside it.
+
 Each accepted pass carries forward its expanded window lengths, candidates and
 selected panel. Only currently affected or min-max bottleneck windows are
 expanded again, within the same layout bounds; unchanged interaction energies

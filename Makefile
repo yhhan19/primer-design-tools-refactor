@@ -63,4 +63,16 @@ $(BUILD_DIR):
 clean:
 	rm -rf $(BIN_DIR) $(BUILD_DIR)
 
-.PHONY: all clean
+
+# Standalone diagnostics. Built on demand with `make tools`, run separately, and
+# never part of `all` or of the dpro pipeline. Links every object except main.o.
+TOOLS_DIR := tools
+TOOL_OBJS := $(filter-out $(BUILD_DIR)/main.o,$(OBJS))
+TOOL_BINS := $(BIN_DIR)/dump-candidate-stats
+
+tools: $(TOOL_BINS)
+
+$(BIN_DIR)/dump-candidate-stats: $(TOOLS_DIR)/dump_candidate_stats.cpp $(TOOL_OBJS) | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) $< $(TOOL_OBJS) $(P3_OBJS) -o $@ $(LDLIBS)
+
+.PHONY: all clean tools

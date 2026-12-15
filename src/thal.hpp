@@ -49,6 +49,40 @@ struct ThermoProfile {
 
 // ── Thal ─────────────────────────────────────────────────────────────────────
 
+// Weight given to a pair forbidden by a 3' sequence rule: finite (sums and
+// objectives stay well defined) but far below any real dimer energy, so every
+// objective treats it as the worst possible interaction.
+constexpr double kForbiddenDimerDg = -1.0e6; // cal/mol
+
+// Settings and results for Thal's topology-aware dimer weight (see Thal).
+struct DimerTopologyWeight {
+    bool enabled = false;
+    double lambda_linear = 1.0;
+    // Hard 3' sequence rules, applied with either weight (0 = off):
+    // forbid A[-k:] == revcomp(B[-k:]) for any k >= forbid_perfect_3prime, and
+    // forbid any 3'-3' overlap of >= forbid_mismatch_window nt with <= 1 mismatch.
+    // forbid_perfect_3prime is also the minimum overlap the reports detect, so a
+    // reported 3'-3' overlap is always one this rule forbids.
+    std::size_t forbid_perfect_3prime = 0;
+    std::size_t forbid_mismatch_window = 0;
+    bool operator==(const DimerTopologyWeight& o) const {
+        return enabled == o.enabled && lambda_linear == o.lambda_linear &&
+               forbid_perfect_3prime == o.forbid_perfect_3prime &&
+               forbid_mismatch_window == o.forbid_mismatch_window;
+    }
+};
+// Raw window-worst dG per term (cal/mol); +infinity when no such structure.
+// effective = min(any, one_end - RT ln lambda_linear); both_ends is reported only.
+struct DimerTopologyTerms {
+    double any = 0, one_end = 0, both_ends = 0, effective = 0;
+    // Length of the worst exact 3'-3' overlap with >= forbid_perfect_3prime nt, 0 if
+    // none or the rule is off. The amplifiable product is s1 + revcomp(s2 without its
+    // last `overlap` bases).
+    std::size_t overlap = 0;
+    // Term that sets `effective`: 0 = any structure, 1 = one 3' end.
+    int dominant = 0;
+};
+
 class Thal {
 public:
     // ── Primer3/libthal interface ─────────────────────────────────────────────
@@ -87,6 +121,31 @@ public:
                                          double max_c);
 
     static double compute_dimer_dg(const std::string& s1, const std::string& s2);
+
+    // Topology-aware dimer weight (off unless configured). When enabled,
+    // compute_dimer_worst_dg returns the effective dG
+    //   min( G_any, G_one_end - R T ln(lambda_linear) )
+    // G_any:       libthal's best structure (unchanged default weight).
+    // G_one_end:   best structure with a primer's 3' terminal base paired
+    //              (libthal END1/END2): extendable at least once.
+    // With lambda_linear = 1 (default) this equals G_any. Amplifiable 3'-3'
+    // matches are excluded by the hard 3' rules (forbid_*), not weighted;
+    // G_both_ends (exact 3'-3' overlap of >= forbid_perfect_3prime nt) is still
+    // computed for reports; it is +infinity when that rule is off.
+    // Multiplying a low bound fraction by lambda equals lowering dG by RT ln(lambda),
+    // so the offsets weight bound fractions. Every term is the minimum over the
+    // dimer temperature window endpoints, including the offset's T dependence.
+    using DimerTopologyWeight = ::DimerTopologyWeight;
+    using DimerTopologyTerms = ::DimerTopologyTerms;
+    static void configure_dimer_topology(const DimerTopologyWeight& weight);
+    static const DimerTopologyWeight& dimer_topology() { return topology_; }
+    static double dna_conc_nM() { return base_args_.dna_conc; }
+    // Why the configured 3' rules forbid this pair (physical 5'->3'), or "" if allowed.
+    static std::string dimer_forbidden_reason(const std::string& s1, const std::string& s2);
+    // Uncached; physical 5'->3' inputs. For reports and tests.
+    static DimerTopologyTerms compute_dimer_topology_terms(const std::string& s1,
+                                                           const std::string& s2, double min_c,
+                                                           double max_c);
 
     // Both sequences are physical 5'->3' DNA (ACGT; lowercase accepted).
     // Uses initialized salts and libthal's single selected structure, not an
@@ -195,12 +254,15 @@ private:
     static inline thal_args base_args_{};
     static inline bool initialized_ = false;
     static inline std::string dimer_cache_context_;
+    static inline std::string dimer_cache_base_context_;
+    static inline DimerTopologyWeight topology_{};
     static inline std::string dimer_cache_directory_;
     static inline std::shared_ptr<DimerInteractionCache> dimer_cache_;
     static double calculate_dimer_worst_dg(const std::string& s1, const std::string& s2,
                                            double min_c, double max_c);
     static thal_results calculate_dimer_thermodynamics(const std::string& s1, const std::string& s2,
-                                                       double temperature_c);
+                                                       double temperature_c,
+                                                       thal_alignment_type type = thal_any);
     static DuplexBindingResult
     compute_fraction_bound_impl(const std::string& s1, const std::string& s2, double temperature_c,
                                 double concentration1_nM, double concentration2_nM,

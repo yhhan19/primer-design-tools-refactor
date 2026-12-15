@@ -1,0 +1,101 @@
+{
+  "settings": {
+    "three_prime_window": 5,
+    "dimer_conditions": {
+      "mv_conc": 50,
+      "dv_conc": 1.5,
+      "dntp_conc": 0.6,
+      "dna_conc": 200
+    },
+    "dimer_temperatures_c": [
+      58,
+      62
+    ],
+    "dimer_cutoffs_cal_per_mol": [
+      -2000,
+      -3000,
+      -4000,
+      -5000,
+      -6000
+    ]
+  },
+  "tools": {
+    "dpro-site": {
+      "amplicons": 35,
+      "sites": 70,
+      "oligos": 70,
+      "max_oligos_per_site": 1,
+      "tiling": {
+        "insert_coverage_percent": 98.52,
+        "uncovered_5prime_end": 99,
+        "uncovered_3prime_end": 60,
+        "internal_gaps": 0,
+        "largest_internal_gap": 0
+      },
+      "train_k0": {
+        "joint_amplicon_coverage": 0.8012,
+        "concentration_weighted_coverage": 0.8012,
+        "concentration_weighted_coverage_per_site_pooling": 0.8012,
+        "worst_amplicon_coverage": 0.3684,
+        "amplicons_below_90pct": 24,
+        "sequences_all_amplicons_bound": 0.0,
+        "evaluated_pairs": 1348
+      },
+      "test_k0": {
+        "joint_amplicon_coverage": 0.8752,
+        "concentration_weighted_coverage": 0.8752,
+        "concentration_weighted_coverage_per_site_pooling": 0.8752,
+        "worst_amplicon_coverage": 0.3,
+        "amplicons_below_90pct": 12,
+        "sequences_all_amplicons_bound": 0.0,
+        "evaluated_pairs": 697
+      },
+      "train_k1": {
+        "joint_amplicon_coverage": 0.9815,
+        "concentration_weighted_coverage": 0.9815,
+        "concentration_weighted_coverage_per_site_pooling": 0.9815,
+        "worst_amplicon_coverage": 0.8718,
+        "amplicons_below_90pct": 2,
+        "sequences_all_amplicons_bound": 0.6154,
+        "evaluated_pairs": 1348
+      },
+      "test_k1": {
+        "joint_amplicon_coverage": 0.99,
+        "concentration_weighted_coverage": 0.99,
+        "concentration_weighted_coverage_per_site_pooling": 0.99,
+        "worst_amplicon_coverage": 0.95,
+        "amplicons_below_90pct": 0,
+        "sequences_all_amplicons_bound": 0.75,
+        "evaluated_pairs": 697
+      },
+      "train_k2": {
+        "joint_amplicon_coverage": 0.9963,
+        "concentration_weighted_coverage": 0.9963,
+        "concentration_weighted_coverage_per_site_pooling": 0.9963,
+        "worst_amplicon_coverage": 0.9487,
+        "amplicons_below_90pct": 0,
+        "sequences_all_amplicons_bound": 0.8974,
+        "evaluated_pairs": 1348
+      },
+      "test_k2": {
+        "joint_amplicon_coverage": 0.9943,
+        "concentration_weighted_coverage": 0.9943,
+        "concentration_weighted_coverage_per_site_pooling": 0.9943,
+        "worst_amplicon_coverage": 0.95,
+        "amplicons_below_90pct": 0,
+        "sequences_all_amplicons_bound": 0.85,
+        "evaluated_pairs": 697
+      },
+      "dimers": {
+        "worst_dg_cal_per_mol": -3317.0,
+        "median_site_worst_dg": -2795.1,
+        "sites_below_-2000": 70,
+        "sites_below_-3000": 3,
+        "sites_below_-4000": 0,
+        "sites_below_-5000": 0,
+        "sites_below_-6000": 0
+      },
+      "runtime_seconds": 73.79
+    }
+  }
+}

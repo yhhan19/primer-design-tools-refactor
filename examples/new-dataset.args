@@ -1,0 +1,57 @@
+# Template for a new dataset. Run:
+#   ./bin/dpro --args examples/new-dataset.args
+# Unlisted or commented keys use the default shown. Options given after --args on
+# the command line override this file. Everything after '#' on a line is ignored,
+# so paths must not contain '#'.
+
+# --- Required: set for every dataset ---
+input_file  = data/NEW/aligned     # one aligned FASTA, or a directory of .fa/.fasta segments
+output_file = results/NEW/final    # filename prefix; create results/NEW first
+
+# --- Assay: match your sequencing platform and PCR protocol ---
+amplicon_min_length = 252          # product size range, bp (read length limits)
+amplicon_max_length = 420
+binding_temp = 60                  # annealing temperature, C (pair ranking, binding objective)
+dimer_min_temp = 58                # dimer scoring window, usually around annealing
+dimer_max_temp = 62
+mv   = 50                          # monovalent salt, mM
+dv   = 1.5                         # Mg2+, mM
+dntp = 0.6                         # dNTP, mM
+dna  = 200                         # primer concentration, nM
+
+# --- Background screening (optional; omit to skip off-target search) ---
+# ref_file = data/NEW/host.fasta
+# off_target_dg_cutoff = -15000
+# off_target_temp = 37
+
+# --- Variation handling ---
+# site-variation is now experimental and no longer the default (pair-binding is).
+experimental  = 1
+pdr_objective = site-variation     # site-variation | pair-binding | coverage
+# pair_max_mismatches = 2
+# pair_max_3prime_mismatches = 0
+# pair_3prime_window = 5
+# pair_min_relative_bound = 0.5
+
+# --- Dimers: choose the cutoff from a landscape run first ---
+# dimer_dg_cutoff = -3000          # cutoff objectives only (default -3000); pass
+#                                    --dimer-dg-cutoff on the command line so the
+#                                    same file also works with --dimer-objectives min-max
+dimer_restarts = 400
+dimer_iterations = 5000            # proposals per restart
+pdr_expansion_rounds = 1           # 1..5
+
+# --- Run ---
+threads = 8
+seed = 42
+
+# --- Primer3 (defaults are usually fine) ---
+# pdr_length = 40
+# p3_min_size = 18
+# p3_opt_size = 20
+# p3_max_size = 25
+# p3_min_tm = 57
+# p3_opt_tm = 60
+# p3_max_tm = 63
+# p3_min_gc = 40
+# p3_max_gc = 60

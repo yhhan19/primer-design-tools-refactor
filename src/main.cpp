@@ -4,6 +4,7 @@
 #include "graph.hpp"
 #include "pipeline.hpp"
 #include "run_log.hpp"
+#include "panel_summary.hpp"
 
 static void print_usage(const char* prog, bool all = false) {
     const Args defaults;
@@ -25,6 +26,8 @@ static void print_usage(const char* prog, bool all = false) {
         << "                    Options/configurations apply in command-line order; later values "
            "override earlier ones.\n"
         << "                    Effective settings are saved to <output>.args.\n"
+        << "  --separate-svgs   Also keep each figure as its own SVG (default: all figures are\n"
+        << "                    combined into <output>.svg; scripts/*.py need the separate files)\n"
         << "\n"
         << "PDR / risk optimization parameters:\n"
         << "  --amplicon-min-length <int>  Amplicon min length, bp (default "
@@ -36,10 +39,11 @@ static void print_usage(const char* prog, bool all = false) {
         << ")\n"
         << "  --pdr-min-candidates <int>  Exact Primer3 candidates required per PDR side (default "
         << defaults.pdr_min_candidates << ": adaptive)\n"
-        << "  --pdr-objective <site|binding|coverage>  PDR cost over left/right region pairs,\n"
-           "                    averaged over MSA sequences: site = site variation (alias\n"
-           "                    site-variation), binding = bound fraction (alias pair-binding),\n"
-           "                    coverage = mismatch tiers (default site-variation)\n"
+        << "  --pdr-objective <binding|coverage|site>  PDR cost over left/right region pairs,\n"
+           "                    averaged over MSA sequences: binding = bound fraction (alias\n"
+           "                    pair-binding), coverage = mismatch tiers, site = site variation\n"
+           "                    (alias site-variation, needs --experimental)\n"
+           "                    (default pair-binding)\n"
         << "  --pdr-top-primers <int>  Best individual candidates averaged by primer-coverage/"
            "primer-binding (default "
         << defaults.pdr_top_primers << ")\n"
@@ -62,13 +66,13 @@ static void print_usage(const char* prog, bool all = false) {
            "(default "
         << defaults.num_return << ")\n"
         << "\nMSA pair filtering (after pair geometry checks):\n"
-        << "  --pair-keep-percent <0-100>  Ranked pairs to retain, including ties (default "
-        << defaults.pair_keep_percent << ")\n"
         << "  --pair-min-relative-bound <0-1>  Minimum joint binding relative to best pair "
            "(default "
         << defaults.pair_bound_relative_min << ")\n"
-        << "  --pair-min-return <int>     Minimum pairs retained when available (default "
-        << defaults.pair_min_return << ")\n"
+        << "  --pair-max-return <int>     Optional safety cap on eligible pairs kept per PDR, "
+           "boundary ties kept\n"
+        << "                    (default 0: no cap; every pair passing the relative bound is "
+           "kept)\n"
         << "  --pair-max-mismatches <int>  Maximum mismatches per primer for joint coverage "
            "(default "
         << defaults.pair_max_mismatches << ")\n"
@@ -76,7 +80,7 @@ static void print_usage(const char* prog, bool all = false) {
         << defaults.pair_max_3prime_mismatches << ")\n"
         << "  --pair-3prime-window <int>  Terminal window length in bases (default "
         << defaults.pair_3prime_window << ")\n"
-        << "  Rank follows the PDR objective: site = joint coverage, 3-prime match, bound fraction;\n"
+        << "  Rank follows the PDR objective: site = joint coverage, bound fraction;\n"
         << "  binding = bound fraction, coverage score; coverage = coverage score, bound fraction.\n"
         << "  Fractions use all MSA sequences; gaps/ambiguous sites are unknown, not matches.\n"
         << "\n"
@@ -115,11 +119,12 @@ static void print_usage(const char* prog, bool all = false) {
            "min-affected-primers.\n"
         << "                           min-affected-amplicons minimizes affected targets, then "
            "total cutoff deficit.\n"
-        << "                           min-affected-primers minimizes affected primer count only; "
-           "no tie-breakers.\n"
+        << "                           min-affected-primers minimizes affected primer count, "
+           "then maximizes the selected\n"
+        << "                           pairs' template binding (minimum, then mean joint bound "
+           "fraction).\n"
         << "  --dimer-final-objective <objective>  Objective supplying the final panel (default "
            "first listed)\n"
-        << "  --dimer-rounds <int>  Reserved; refinement is disabled, only 1 is accepted\n"
         << "  --dimer-restarts <int>  Main selection restarts per objective/pool (default "
         << defaults.dimer_restarts << ")\n"
         << "  --dimer-landscape-points <int>  Independent cutoff optimizations, 0 disables; "
@@ -141,9 +146,32 @@ static void print_usage(const char* prog, bool all = false) {
            "<output-directory>/.dpro-dimer-cache (default auto)\n"
         << "  --dimer-bad-percent <double>  Allowed worst interactions in percent [0,100), default "
         << defaults.dimer_bad_percent << "\n"
-        << "  --dimer-dg-cutoff <double>  Minimize interactions strictly below this dG (cal/mol; "
-           "default "
-        << Args::default_dimer_dg_cutoff << "); errors with incompatible objectives\n"
+        << "  --dimer-bound-cutoff <double>  Minimize interactions whose equilibrium fraction "
+           "bound exceeds this, in (0,1)\n"
+        << "                           (default " << Args::default_dimer_bound_cutoff
+        << " for cutoff objectives), at --dimer-min-temp and --dna (each primer);\n"
+        << "                           converted once to the equivalent dG cutoff\n"
+        << "  --dimer-dg-cutoff <double>  Alternative: minimize interactions strictly below this "
+           "dG (cal/mol)\n"
+        << "                           The later of the two cutoff options wins; both error with "
+           "incompatible objectives\n"
+        << "  --dimer-weight <topology|best-structure>  Dimer edge weight (default topology): "
+           "effective dG\n"
+        << "                           min(G_any, G_one_3prime_end - RT ln L_lin); equals G_any "
+           "at L_lin = 1\n"
+        << "                           best-structure (experimental; formerly any): libthal "
+           "best-structure dG only\n"
+        << "  --dimer-lambda-linear <double>  Weight L_lin >= 1 for one 3'-anchored (linear) "
+           "dimers (default "
+        << defaults.dimer_lambda_linear << ": no extra weight)\n"
+        << "  --dimer-forbid-3prime-match <int>  Forbid any pool pair (or self) whose 3' ends match "
+           "perfectly\n"
+        << "                           over >= N nt; minimizing such pairs comes before every "
+           "other objective (default "
+        << defaults.dimer_forbid_3prime_match << "; 0 = off)\n"
+        << "  --dimer-forbid-3prime-mismatch <int>  Forbid pairs whose 3' ends overlap over >= N nt "
+           "with <= 1 mismatch (default "
+        << defaults.dimer_forbid_3prime_mismatch << "; 0 = off)\n"
         << "  --dimer-min-temp <double>  Annealing window minimum in C (default "
         << defaults.dimer_temp_min.value() << ")\n"
         << "  --dimer-max-temp <double>  Annealing window maximum in C (default "
@@ -171,9 +199,9 @@ static void print_usage(const char* prog, bool all = false) {
         << "  Dimer SA: configurable restarts and proposals/restart, initial temperature 1000 "
            "(1 for cutoff counts),\n"
         << "            exponential cooling toward 1e-6; each objective resets to --seed.\n"
-        << "  All dimer objectives exclude self-dimers. Higher dG is better.\n"
+        << "  Dimer objectives score each primer's self-dimer like a pair. Higher dG is better.\n"
         << "  top-k-bound uses k=floor(edges * percent/100), then maximizes rank k+1.\n"
-        << "  Final dimer labels use --dimer-dg-cutoff, or -3000 cal/mol for other objectives.\n"
+        << "  Final dimer labels use the dimer cutoff as dG, or -3000 cal/mol for other objectives.\n"
         << "  BED columns 8-12 contain dimer status, partner count, worst bad dG, cutoff, partner "
            "names.\n"
         << "  .bad-dimers.tsv lists selected pairs below that cutoff; orange primer outlines mark "
@@ -187,6 +215,14 @@ static void print_usage(const char* prog, bool all = false) {
            "bounded by alternating-pool layout (default 20)\n"
         << "  --pdr-expansion-rounds <1..5>  Maximum cumulative expansion passes; stop on no "
            "accepted improvement (default 1)\n"
+        << "  --pdr-expansion-binding-rounds <0..10>  Once the panel is clean: binary-search the "
+           "largest relative\n"
+        << "                           binding floor tau (from --pair-min-relative-bound to 1) "
+           "with a clean panel,\n"
+        << "                           then widen PDRs blocking tau + resolution; at most this many "
+           "widenings (default 0 = off)\n"
+        << "  --pdr-expansion-binding-resolution <(0,1)>  Binary-search resolution of tau "
+           "(default 0.05)\n"
         << "  Original candidates are retained; final layout and configured objective are "
            "checked.\n"
         << "\nOther:\n"
@@ -217,15 +253,23 @@ static void print_usage(const char* prog, bool all = false) {
             << "  --expand-affected-pdrs    -> --pdr-expansion\n"
             << "  --no-expand-affected-pdrs -> --no-pdr-expansion\n"
             << "  -I N                      -> --dimer-iterations 5N (-I counted proposals in fifths)\n"
+            << "  --dimer-rounds            -> ignored (dimer refinement rounds were removed)\n"
+            << "  --dimer-self-filter       -> ignored (self-dimers are scored in the dimer "
+               "objectives)\n"
+            << "  --dimer-lambda-amplifiable, --dimer-min-overlap, --dimer-overhang-tolerance\n"
+            << "                            -> ignored (3'-3' overlaps use the forbid rules)\n"
+            << "  --pair-keep-percent, --pair-min-return -> ignored (relative bound; cap with "
+               "--pair-max-return)\n"
             << "  Saved .args files with the old keys still load.\n"
             << "\nExperimental settings (rejected unless --experimental is given):\n"
-            << "  -a, --pdr-search fixed, --pdr-objective primer-coverage|primer-binding,\n"
+            << "  -a, --pdr-search fixed,\n"
+            << "  --pdr-objective site-variation|primer-coverage|primer-binding,\n"
             << "  --pdr-top-primers, --pdr-min-candidates, --pdr-max-score, --pdr-min-score,\n"
             << "  --off-target-mode single, --off-target-seed-length,\n"
             << "  --off-target-max-adjacent-mismatches, --off-target-chunk-size,\n"
             << "  --off-target-block-size, --dimer-objectives other than min-affected-primers,\n"
-            << "  --dimer-final-objective, --dimer-bad-percent, --dimer-start-prefix and\n"
-            << "  --dimer-landscape-*.\n"
+            << "  --dimer-final-objective, --dimer-bad-percent, --dimer-start-prefix,\n"
+            << "  --dimer-weight best-structure and --dimer-landscape-*.\n"
             << "  A setting counts as used when it differs from its default. Runs that use\n"
             << "  them report it in the run log and save experimental = 1 in <output>.args.\n";
         return;
@@ -241,7 +285,6 @@ static void print_usage(const char* prog, bool all = false) {
                                                "--pdr-min-score",
                                                "--candidate-min-return",
                                                "--dimer-final-objective",
-                                               "--dimer-rounds",
                                                "--dimer-start-prefix",
                                                "--dimer-bad-percent",
                                                "--off-target-max-adjacent-mismatches",
@@ -364,6 +407,7 @@ static double require_numeric(int& i, int argc, char** argv, const char* opt) {
 
 struct ParseState {
     bool expansion_explicit = false;
+    bool objective_explicit = false;
 };
 
 static Args parse_args_file(const std::string& path, Args a, ParseState& state) {
@@ -441,6 +485,11 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             a.log_file = val;
         } else if (key == "console_mode") {
             a.console_mode = val;
+        } else if (key == "separate_svgs") {
+            if (val != "0" && val != "1") {
+                throw std::runtime_error("Invalid separate_svgs");
+            }
+            a.separate_svgs = val == "1";
         } else if (key == "rate_file") {
             a.rate_file = val;
         } else if (key == "ref_file") {
@@ -455,8 +504,11 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             a.len_PDR = std::stoull(val);
         } else if (key == "pdr_search") {
             a.pdr_search = val;
+        } else if (key == "baseline") {
+            a.baseline = val;
         } else if (key == "pdr_objective") {
             a.pdr_objective = val;
+            state.objective_explicit = true;
         } else if (key == "pdr_top_primers") {
             std::size_t consumed = 0;
             if (val.empty() || val[0] == '-') {
@@ -542,29 +594,30 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             a.temp = std::stod(val);
         } else if (key == "binding_temp") {
             a.binding_temp = std::stod(val);
+        } else if (key == "pdr_expansion_binding_resolution") {
+            std::size_t consumed = 0;
+            a.pdr_expansion_binding_resolution = std::stod(val, &consumed);
+            if (consumed != val.size()) {
+                throw std::runtime_error("Invalid pdr_expansion_binding_resolution in args file");
+            }
         } else if (key == "pair_min_relative_bound") {
             std::size_t consumed = 0;
             a.pair_bound_relative_min = std::stod(val, &consumed);
             if (consumed != val.size()) {
                 throw std::runtime_error("Invalid pair_min_relative_bound in args file");
             }
-        } else if (key == "pair_keep_percent") {
+        } else if (key == "pair_keep_percent" || key == "pair_min_return") {
+            std::cerr << "Warning: deprecated config key " << key
+                      << " is ignored (pairs passing --pair-min-relative-bound are kept; "
+                         "--pair-max-return caps them)\n";
+        } else if (key == "pair_max_return") {
             std::size_t consumed = 0;
             if (val.empty() || val[0] == '-') {
-                throw std::runtime_error("Invalid --pair-keep-percent in args file");
+                throw std::runtime_error("Invalid --pair-max-return in args file");
             }
-            a.pair_keep_percent = std::stod(val, &consumed);
+            a.pair_max_return = std::stoull(val, &consumed);
             if (consumed != val.size()) {
-                throw std::runtime_error("Invalid --pair-keep-percent in args file");
-            }
-        } else if (key == "pair_min_return") {
-            std::size_t consumed = 0;
-            if (val.empty() || val[0] == '-') {
-                throw std::runtime_error("Invalid --pair-min-return in args file");
-            }
-            a.pair_min_return = std::stoull(val, &consumed);
-            if (consumed != val.size()) {
-                throw std::runtime_error("Invalid --pair-min-return in args file");
+                throw std::runtime_error("Invalid --pair-max-return in args file");
             }
         } else if (key == "pair_max_mismatches") {
             std::size_t consumed = 0;
@@ -601,7 +654,8 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             }
             a.expand_affected_pdrs = val == "1";
             state.expansion_explicit = true;
-        } else if (key == "pdr_expansion_bases" || key == "pdr_expansion_rounds") {
+        } else if (key == "pdr_expansion_bases" || key == "pdr_expansion_rounds" ||
+                   key == "pdr_expansion_binding_rounds") {
             std::size_t parsed = 0;
             if (val.empty() || val[0] == '-') {
                 throw std::runtime_error("Invalid " + key);
@@ -612,8 +666,10 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             }
             if (key == "pdr_expansion_bases") {
                 a.pdr_expansion_bases = value;
-            } else {
+            } else if (key == "pdr_expansion_rounds") {
                 a.pdr_expansion_rounds = value;
+            } else {
+                a.pdr_expansion_binding_rounds = value;
             }
         } else if (key == "dimer_landscape_only") {
             if (val != "0" && val != "1") {
@@ -646,7 +702,10 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             } else {
                 a.dimer_landscape_iterations = value;
             }
-        } else if (key == "dimer_rounds" || key == "dimer_landscape_points") {
+        } else if (key == "dimer_rounds") {
+            std::cerr << "Warning: deprecated config key dimer_rounds is ignored (dimer "
+                         "refinement rounds were removed)\n";
+        } else if (key == "dimer_landscape_points") {
             std::size_t parsed = 0;
             if (val.empty() || val[0] == '-') {
                 throw std::runtime_error("Invalid " + key);
@@ -655,11 +714,7 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             if (parsed != val.size()) {
                 throw std::runtime_error("Invalid " + key);
             }
-            if (key == "dimer_rounds") {
-                a.dimer_rounds = value;
-            } else {
-                a.dimer_landscape_points = value;
-            }
+            a.dimer_landscape_points = value;
         } else if (key == "dimer_landscape_min_cutoff" || key == "dimer_landscape_max_cutoff") {
             std::size_t parsed = 0;
             const double value = std::stod(val, &parsed);
@@ -685,6 +740,41 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             if (parsed != val.size()) {
                 throw std::runtime_error("Invalid --dimer-dg-cutoff in args file");
             }
+            a.dimer_bound_cutoff.reset();
+        } else if (key == "dimer_bound_cutoff") {
+            std::size_t parsed = 0;
+            a.dimer_bound_cutoff = std::stod(val, &parsed);
+            if (parsed != val.size()) {
+                throw std::runtime_error("Invalid --dimer-bound-cutoff in args file");
+            }
+            a.dimer_dg_cutoff.reset();
+        } else if (key == "dimer_weight") {
+            a.dimer_weight = val;
+        } else if (key == "dimer_lambda_linear") {
+            std::size_t parsed = 0;
+            a.dimer_lambda_linear = std::stod(val, &parsed);
+            if (parsed != val.size()) {
+                throw std::runtime_error("Invalid --dimer-lambda-linear in args file");
+            }
+        } else if (key == "dimer_lambda_amplifiable" || key == "dimer_min_overlap" ||
+                   key == "dimer_overhang_tolerance") {
+            std::cerr << "Warning: deprecated config key " << key
+                      << " is ignored (3'-3' overlaps are handled by "
+                         "dimer_forbid_3prime_match/dimer_forbid_3prime_mismatch)\n";
+        } else if (key == "dimer_self_filter") {
+            std::cerr << "Warning: deprecated config key dimer_self_filter is ignored "
+                         "(self-dimers are scored in the dimer objectives)\n";
+        } else if (key == "dimer_forbid_3prime_match" || key == "dimer_forbid_3prime_mismatch") {
+            std::size_t parsed = 0;
+            if (val.empty() || val[0] == '-') {
+                throw std::runtime_error("Invalid " + key + " in args file");
+            }
+            const auto value = std::stoull(val, &parsed);
+            if (parsed != val.size()) {
+                throw std::runtime_error("Invalid " + key + " in args file");
+            }
+            (key == "dimer_forbid_3prime_match" ? a.dimer_forbid_3prime_match
+                                                : a.dimer_forbid_3prime_mismatch) = value;
         } else if (key == "dimer_min_temp") {
             a.dimer_temp_min = std::stod(val);
         } else if (key == "dimer_max_temp") {
@@ -735,6 +825,7 @@ static void save_args(const Args& a, const std::string& path) {
         f << "log_file = " << a.log_file << "\n";
     }
     f << "console_mode = " << a.console_mode << "\n";
+    f << "separate_svgs = " << a.separate_svgs << "\n";
     if (!a.ref_file.empty()) {
         f << "ref_file    = " << a.ref_file << "\n";
     }
@@ -748,6 +839,7 @@ static void save_args(const Args& a, const std::string& path) {
     f << "amplicon_max_length = " << a.len_amp << "\n";
     f << "pdr_length  = " << a.len_PDR << "\n";
     f << "pdr_search  = " << a.pdr_search << "\n";
+    f << "baseline = " << a.baseline << "\n";
     f << "pdr_objective = " << a.pdr_objective << "\n";
     f << "pdr_top_primers = " << a.pdr_top_primers << "\n";
     f << "pdr_top_pairs = " << a.pdr_top_pairs << "\n";
@@ -758,8 +850,7 @@ static void save_args(const Args& a, const std::string& path) {
 
     f << "\n# MSA pair filtering\n";
     f << "pair_min_relative_bound = " << a.pair_bound_relative_min << "\n";
-    f << "pair_keep_percent = " << a.pair_keep_percent << "\n";
-    f << "pair_min_return = " << a.pair_min_return << "\n";
+    f << "pair_max_return = " << a.pair_max_return << "\n";
     f << "pair_max_mismatches = " << a.pair_max_mismatches << "\n";
     f << "pair_max_3prime_mismatches = " << a.pair_max_3prime_mismatches << "\n";
     f << "pair_3prime_window = " << a.pair_3prime_window << "\n";
@@ -771,7 +862,8 @@ static void save_args(const Args& a, const std::string& path) {
     f << "pdr_expansion = " << a.expand_affected_pdrs << "\n";
     f << "pdr_expansion_bases = " << a.pdr_expansion_bases << "\n";
     f << "pdr_expansion_rounds = " << a.pdr_expansion_rounds << "\n";
-    f << "dimer_rounds = " << a.dimer_rounds << "\n";
+    f << "pdr_expansion_binding_rounds = " << a.pdr_expansion_binding_rounds << "\n";
+    f << "pdr_expansion_binding_resolution = " << a.pdr_expansion_binding_resolution << "\n";
     f << "dimer_landscape_points = " << a.dimer_landscape_points << "\n";
     f << "dimer_landscape_adaptive = " << a.dimer_landscape_adaptive << "\n";
     f << "dimer_landscape_only = " << a.landscape_only << "\n";
@@ -789,9 +881,19 @@ static void save_args(const Args& a, const std::string& path) {
     }
     f << "dimer_bad_percent = " << std::setprecision(std::numeric_limits<double>::max_digits10)
       << a.dimer_bad_percent << "\n";
-    if (a.dimer_dg_cutoff) {
+    if (a.dimer_bound_cutoff) {
+        // The dG cutoff is derived from this at run time; saving only the source
+        // keeps a reloaded run independent of key order.
+        f << "dimer_bound_cutoff = " << *a.dimer_bound_cutoff << "\n";
+    } else if (a.dimer_dg_cutoff) {
         f << "dimer_dg_cutoff = " << *a.dimer_dg_cutoff << "\n";
     }
+    f << "dimer_weight = " << a.dimer_weight << "\n";
+    if (a.dimer_weight == "topology") {
+        f << "dimer_lambda_linear = " << a.dimer_lambda_linear << "\n";
+    }
+    f << "dimer_forbid_3prime_match = " << a.dimer_forbid_3prime_match << "\n";
+    f << "dimer_forbid_3prime_mismatch = " << a.dimer_forbid_3prime_mismatch << "\n";
     if (a.dimer_temp_min) {
         f << "dimer_min_temp = " << *a.dimer_temp_min << "\n";
     }
@@ -846,7 +948,8 @@ static std::vector<std::string> experimental_settings(const Args& a) {
     };
     check(!a.rate_file.empty(), "-a (precomputed site-risk, PDR-only mode)");
     check(a.pdr_search != d.pdr_search, "--pdr-search " + a.pdr_search);
-    check(a.pdr_objective == "primer-coverage" || a.pdr_objective == "primer-binding",
+    check(a.pdr_objective == "site-variation" || a.pdr_objective == "primer-coverage" ||
+              a.pdr_objective == "primer-binding",
           "--pdr-objective " + a.pdr_objective);
     check(a.pdr_top_primers != d.pdr_top_primers, "--pdr-top-primers");
     check(a.pdr_min_candidates != d.pdr_min_candidates, "--pdr-min-candidates");
@@ -859,6 +962,7 @@ static std::vector<std::string> experimental_settings(const Args& a) {
     check(!a.dimer_select.empty() && a.dimer_select != a.dimer_methods,
           "--dimer-final-objective " + a.dimer_select);
     check(a.dimer_bad_percent != d.dimer_bad_percent, "--dimer-bad-percent");
+    check(a.dimer_weight == "best-structure", "--dimer-weight best-structure");
     check(!a.dimer_start_prefix.empty(), "--dimer-start-prefix");
     check(a.dimer_landscape_points != d.dimer_landscape_points || a.dimer_landscape_adaptive ||
               a.landscape_only || a.dimer_landscape_restarts != d.dimer_landscape_restarts ||
@@ -909,6 +1013,8 @@ static Args parse_args(int argc, char** argv) {
             a.log_file = require_value(i, argc, argv, "--log-file");
         } else if (is_flag(cur, "--console-mode")) {
             a.console_mode = require_value(i, argc, argv, "--console-mode");
+        } else if (is_flag(cur, "--separate-svgs")) {
+            a.separate_svgs = true;
         } else if (is_flag(cur, "-i")) {
             a.input_file = require_value(i, argc, argv, "-i");
             std::cout << " " << a.input_file << "  # Input file";
@@ -966,12 +1072,15 @@ static Args parse_args(int argc, char** argv) {
         } else if (match_option(cur, "--pair-min-relative-bound", {}, {"--pair-bound-relative-min"})) {
             a.pair_bound_relative_min = require_numeric(i, argc, argv, "--pair-min-relative-bound");
             std::cout << " " << a.pair_bound_relative_min << "  # Relative joint-binding floor";
-        } else if (is_flag(cur, "--pair-keep-percent")) {
-            a.pair_keep_percent = require_numeric(i, argc, argv, "--pair-keep-percent");
-            std::cout << " " << a.pair_keep_percent;
-        } else if (is_flag(cur, "--pair-min-return")) {
-            a.pair_min_return = require_integer(i, argc, argv, "--pair-min-return");
-            std::cout << " " << a.pair_min_return;
+        } else if (is_flag(cur, "--pair-keep-percent") || is_flag(cur, "--pair-min-return")) {
+            const std::string flag = cur;
+            std::cout << " " << require_value(i, argc, argv, flag.c_str()) << "  # ignored";
+            std::cerr << "Warning: " << flag
+                      << " is retired and ignored (pairs passing --pair-min-relative-bound are "
+                         "kept; --pair-max-return caps them)\n";
+        } else if (is_flag(cur, "--pair-max-return")) {
+            a.pair_max_return = require_integer(i, argc, argv, "--pair-max-return");
+            std::cout << " " << a.pair_max_return;
         } else if (is_flag(cur, "--pair-max-mismatches")) {
             a.pair_max_mismatches = require_integer(i, argc, argv, "--pair-max-mismatches");
             std::cout << " " << a.pair_max_mismatches;
@@ -996,8 +1105,18 @@ static Args parse_args(int argc, char** argv) {
         } else if (is_flag(cur, "--pdr-expansion-rounds")) {
             a.pdr_expansion_rounds = require_integer(i, argc, argv, "--pdr-expansion-rounds");
             std::cout << " " << a.pdr_expansion_rounds << "  # Maximum expansion passes";
+        } else if (is_flag(cur, "--pdr-expansion-binding-rounds")) {
+            a.pdr_expansion_binding_rounds =
+                require_integer(i, argc, argv, "--pdr-expansion-binding-rounds");
+            std::cout << " " << a.pdr_expansion_binding_rounds << "  # Binding search widenings";
+        } else if (is_flag(cur, "--pdr-expansion-binding-resolution")) {
+            a.pdr_expansion_binding_resolution =
+                require_numeric(i, argc, argv, "--pdr-expansion-binding-resolution");
+            std::cout << " " << a.pdr_expansion_binding_resolution << "  # Binding search resolution";
         } else if (is_flag(cur, "--dimer-rounds")) {
-            a.dimer_rounds = require_integer(i, argc, argv, "--dimer-rounds");
+            std::cout << " " << require_value(i, argc, argv, "--dimer-rounds") << "  # ignored";
+            std::cerr << "Warning: --dimer-rounds is retired and ignored (dimer refinement "
+                         "rounds were removed)\n";
         } else if (is_flag(cur, "--dimer-restarts")) {
             a.dimer_restarts = require_integer(i, argc, argv, "--dimer-restarts");
         } else if (is_flag(cur, "--dimer-landscape-points")) {
@@ -1028,7 +1147,39 @@ static Args parse_args(int argc, char** argv) {
             std::cout << " " << a.dimer_bad_percent;
         } else if (is_flag(cur, "--dimer-dg-cutoff")) {
             a.dimer_dg_cutoff = require_numeric(i, argc, argv, "--dimer-dg-cutoff");
+            a.dimer_bound_cutoff.reset();
             std::cout << " " << *a.dimer_dg_cutoff;
+        } else if (is_flag(cur, "--dimer-bound-cutoff")) {
+            a.dimer_bound_cutoff = require_numeric(i, argc, argv, "--dimer-bound-cutoff");
+            a.dimer_dg_cutoff.reset();
+            std::cout << " " << *a.dimer_bound_cutoff;
+        } else if (is_flag(cur, "--dimer-weight")) {
+            a.dimer_weight = require_value(i, argc, argv, "--dimer-weight");
+            std::cout << " " << a.dimer_weight;
+        } else if (is_flag(cur, "--dimer-self-filter")) {
+            std::cout << " " << require_value(i, argc, argv, "--dimer-self-filter")
+                      << "  # ignored";
+            std::cerr << "Warning: --dimer-self-filter is retired and ignored (self-dimers are "
+                         "scored in the dimer objectives)\n";
+        } else if (is_flag(cur, "--dimer-lambda-linear")) {
+            a.dimer_lambda_linear = require_numeric(i, argc, argv, "--dimer-lambda-linear");
+            std::cout << " " << a.dimer_lambda_linear;
+        } else if (is_flag(cur, "--dimer-lambda-amplifiable") ||
+                   is_flag(cur, "--dimer-min-overlap") ||
+                   is_flag(cur, "--dimer-overhang-tolerance")) {
+            const std::string flag = cur;
+            std::cout << " " << require_value(i, argc, argv, flag.c_str()) << "  # ignored";
+            std::cerr << "Warning: " << flag
+                      << " is retired and ignored (3'-3' overlaps are handled by "
+                         "--dimer-forbid-3prime-match/--dimer-forbid-3prime-mismatch)\n";
+        } else if (is_flag(cur, "--dimer-forbid-3prime-match")) {
+            a.dimer_forbid_3prime_match =
+                require_integer(i, argc, argv, "--dimer-forbid-3prime-match");
+            std::cout << " " << a.dimer_forbid_3prime_match;
+        } else if (is_flag(cur, "--dimer-forbid-3prime-mismatch")) {
+            a.dimer_forbid_3prime_mismatch =
+                require_integer(i, argc, argv, "--dimer-forbid-3prime-mismatch");
+            std::cout << " " << a.dimer_forbid_3prime_mismatch;
         } else if (match_option(cur, "--dimer-min-temp", {}, {"--dimer-temp-min"})) {
             a.dimer_temp_min = require_numeric(i, argc, argv, "--dimer-min-temp");
             std::cout << " " << *a.dimer_temp_min;
@@ -1056,8 +1207,12 @@ static Args parse_args(int argc, char** argv) {
         } else if (is_flag(cur, "--pdr-search")) {
             a.pdr_search = require_value(i, argc, argv, "--pdr-search");
             std::cout << " " << a.pdr_search << "  # PDR search algorithm";
+        } else if (is_flag(cur, "--baseline")) {
+            a.baseline = require_value(i, argc, argv, "--baseline");
+            std::cout << " " << a.baseline << "  # Non-optimized benchmark panel";
         } else if (is_flag(cur, "--pdr-objective")) {
             a.pdr_objective = require_value(i, argc, argv, "--pdr-objective");
+            state.objective_explicit = true;
             std::cout << " " << a.pdr_objective << "  # PDR objective";
         } else if (is_flag(cur, "--pdr-top-primers")) {
             a.pdr_top_primers = require_integer(i, argc, argv, "--pdr-top-primers");
@@ -1161,12 +1316,8 @@ static Args parse_args(int argc, char** argv) {
         a.pair_bound_relative_min > 1) {
         throw std::runtime_error("--pair-min-relative-bound must be finite and in [0,1]");
     }
-    if (!std::isfinite(a.pair_keep_percent) || a.pair_keep_percent < 0 ||
-        a.pair_keep_percent > 100) {
-        throw std::runtime_error("--pair-keep-percent must be finite and in [0,100]");
-    }
-    if (a.pair_min_return == 0 || a.pair_3prime_window == 0) {
-        throw std::runtime_error("--pair-min-return and --pair-3prime-window must be positive");
+    if (a.pair_3prime_window == 0) {
+        throw std::runtime_error("--pair-3prime-window must be positive");
     }
     if (a.pair_max_3prime_mismatches > a.pair_3prime_window) {
         throw std::runtime_error("--pair-max-3prime-mismatches cannot exceed --pair-3prime-window");
@@ -1175,8 +1326,24 @@ static Args parse_args(int argc, char** argv) {
         return method == "min-below-cutoff" || method == "min-affected-amplicons" ||
                method == "min-affected-primers";
     };
+    if (a.dimer_weight == "any") {
+        // Renamed; saved .args files and old command lines still load.
+        std::cerr << "Note: --dimer-weight any is now --dimer-weight best-structure "
+                     "(experimental)\n";
+        a.dimer_weight = "best-structure";
+    }
+    if (a.dimer_weight != "best-structure" && a.dimer_weight != "topology") {
+        throw std::runtime_error("--dimer-weight must be topology or best-structure");
+    }
+    if (!(std::isfinite(a.dimer_lambda_linear) && a.dimer_lambda_linear >= 1)) {
+        throw std::runtime_error("--dimer-lambda-linear must be finite and >= 1");
+    }
     if (a.dimer_dg_cutoff && !std::isfinite(*a.dimer_dg_cutoff)) {
         throw std::runtime_error("--dimer-dg-cutoff must be finite");
+    }
+    if (a.dimer_bound_cutoff && !(std::isfinite(*a.dimer_bound_cutoff) &&
+                                  *a.dimer_bound_cutoff > 0 && *a.dimer_bound_cutoff < 1)) {
+        throw std::runtime_error("--dimer-bound-cutoff must be in (0,1)");
     }
     std::set<std::string> seen_methods;
     std::istringstream method_stream(a.dimer_methods);
@@ -1203,8 +1370,12 @@ static Args parse_args(int argc, char** argv) {
         throw std::runtime_error("--dimer-dg-cutoff is incompatible with --dimer-objectives " +
                                  a.dimer_methods);
     }
-    if (cutoff_objective && !a.dimer_dg_cutoff) {
-        a.dimer_dg_cutoff = Args::default_dimer_dg_cutoff;
+    if (a.dimer_bound_cutoff && !cutoff_objective) {
+        throw std::runtime_error("--dimer-bound-cutoff is incompatible with --dimer-objectives " +
+                                 a.dimer_methods);
+    }
+    if (cutoff_objective && !a.dimer_dg_cutoff && !a.dimer_bound_cutoff) {
+        a.dimer_bound_cutoff = Args::default_dimer_bound_cutoff;
     }
     if (a.dimer_select.empty()) {
         a.dimer_select = a.dimer_methods.substr(0, a.dimer_methods.find(','));
@@ -1226,6 +1397,20 @@ static Args parse_args(int argc, char** argv) {
     if (a.pdr_expansion_rounds < 1 || a.pdr_expansion_rounds > 5) {
         throw std::runtime_error("--pdr-expansion-rounds must be in 1..5");
     }
+    if (a.baseline != "off" && a.baseline != "greedy") {
+        throw std::runtime_error("--baseline must be off or greedy");
+    }
+    if (a.baseline == "greedy" && (a.landscape_only || !a.rate_file.empty())) {
+        throw std::runtime_error("--baseline greedy cannot be combined with landscape-only or "
+                                 "rate-file runs");
+    }
+    if (a.pdr_expansion_binding_rounds > 10) {
+        throw std::runtime_error("--pdr-expansion-binding-rounds must be in 0..10");
+    }
+    if (!std::isfinite(a.pdr_expansion_binding_resolution) ||
+        a.pdr_expansion_binding_resolution <= 0 || a.pdr_expansion_binding_resolution >= 1) {
+        throw std::runtime_error("--pdr-expansion-binding-resolution must be in (0,1)");
+    }
     const bool expansion_supported =
         a.pdr_search == "midpoint" && a.rate_file.empty() && !a.landscape_only;
     if (!state.expansion_explicit) {
@@ -1235,9 +1420,6 @@ static Args parse_args(int argc, char** argv) {
         throw std::runtime_error(
             "--pdr-expansion requires midpoint full-pipeline mode without "
             "--dimer-landscape-only");
-    }
-    if (a.dimer_rounds != 1) {
-        throw std::runtime_error("--dimer-rounds is disabled for now; use 1");
     }
     if (a.dimer_landscape_points == 1 || a.dimer_landscape_points > 100) {
         throw std::runtime_error("--dimer-landscape-points must be 0 or 2..100");
@@ -1269,6 +1451,13 @@ static Args parse_args(int argc, char** argv) {
     }
     Thal::validate_dimer_range(a.dimer_temp_min.value_or(a.temp),
                                a.dimer_temp_max.value_or(a.temp));
+    if (a.dimer_bound_cutoff) {
+        // Selection stays in dG. Each edge holds its worst dG over the window,
+        // which for a duplex (dS < 0) is at the window minimum; there fraction
+        // bound strictly decreases with dG, so this conversion is an exact relabeling.
+        a.dimer_dg_cutoff = dg_for_fraction_bound(
+            *a.dimer_bound_cutoff, a.dimer_temp_min.value_or(a.temp), a.dna_conc, a.dna_conc);
+    }
     if (a.input_file.empty() || a.output_file.empty()) {
         throw std::runtime_error("Missing required -i / -o");
     }
@@ -1280,6 +1469,11 @@ static Args parse_args(int argc, char** argv) {
     }
     if (a.pdr_search != "fixed" && a.pdr_search != "midpoint") {
         throw std::runtime_error("--pdr-search must be either fixed or midpoint");
+    }
+    // A precomputed site-risk file only drives the site-variation objective, so it
+    // selects that objective unless the run names one. Both stay experimental.
+    if (!a.rate_file.empty() && !state.objective_explicit) {
+        a.pdr_objective = "site-variation";
     }
     // Short objective names map to the canonical names saved in .args files.
     if (a.pdr_objective == "site") {
@@ -1294,8 +1488,8 @@ static Args parse_args(int argc, char** argv) {
     if (a.pdr_objective != "site-variation" && a.pdr_objective != "pair-binding" &&
         a.pdr_objective != "coverage" && a.pdr_objective != "primer-coverage" &&
         a.pdr_objective != "primer-binding") {
-        throw std::runtime_error("--pdr-objective must be site (site-variation), binding "
-                                 "(pair-binding) or coverage; primer-coverage and "
+        throw std::runtime_error("--pdr-objective must be binding (pair-binding), coverage or "
+                                 "site (site-variation); site-variation, primer-coverage and "
                                  "primer-binding need --experimental");
     }
     if (!a.pdr_top_pairs) {
@@ -1305,8 +1499,9 @@ static Args parse_args(int argc, char** argv) {
         throw std::runtime_error("--pdr-top-primers must be positive");
     }
     if (a.pdr_objective != "site-variation" && !a.rate_file.empty()) {
-        throw std::runtime_error("Candidate-based --pdr-objective cannot be combined with a "
-                                 "precomputed site-risk file (-a)");
+        throw std::runtime_error("A precomputed site-risk file (-a) requires --pdr-objective "
+                                 "site (site-variation); candidate-based objectives score "
+                                 "primers, not sites");
     }
     if (a.len_amp_min > a.len_amp) {
         throw std::runtime_error("amplicon minimum length cannot exceed its maximum length");
@@ -1321,6 +1516,18 @@ static Args parse_args(int argc, char** argv) {
             "options, not the standard method): " +
             join_settings(experimental_used));
     }
+    // Create the output (and log) directories before anything is written there.
+    for (const auto& path : {a.output_file, a.log_file}) {
+        const auto dir = fs::path(path).parent_path();
+        if (!path.empty() && !dir.empty()) {
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            if (ec) {
+                throw std::runtime_error("Cannot create output directory " + dir.string() + ": " +
+                                         ec.message());
+            }
+        }
+    }
     configure_run_log(a.log_file.empty() ? a.output_file + ".log" : a.log_file, a.console_mode);
     std::cout << "\nProgram Parameters\n";
     std::cout << "  Full log        : "
@@ -1328,6 +1535,10 @@ static Args parse_args(int argc, char** argv) {
     std::cout << "  Console mode    : " << a.console_mode << "\n";
     std::cout << "  Input file      : " << a.input_file << "\n";
     std::cout << "  Output file     : " << a.output_file << "\n";
+    if (a.baseline == "greedy") {
+        std::cout << "  Panel           : greedy baseline (Primer3 top pair per step; no "
+                     "variation, binding filter, dimer step or expansion)\n";
+    }
 
     std::cout << "  Reference file  : "
               << (a.ref_file.empty() ? "(not set; off-target search skipped)" : a.ref_file) << "\n";
@@ -1396,8 +1607,12 @@ static Args parse_args(int argc, char** argv) {
     std::cout << "\nMSA Pair Filter Parameters\n";
     std::cout << "  Relative bound  : " << a.pair_bound_relative_min
               << " times best pair (minimum count never overrides)\n";
-    std::cout << "  Pair keep %     : " << a.pair_keep_percent << " (boundary ties retained)\n";
-    std::cout << "  Pair minimum    : " << a.pair_min_return << " (when available)\n";
+    if (a.pair_max_return) {
+        std::cout << "  Pair cap        : " << a.pair_max_return
+                  << " per PDR (boundary ties retained)\n";
+    } else {
+        std::cout << "  Pair cap        : none (all pairs passing the relative bound)\n";
+    }
     std::cout << "  Max mismatches  : " << a.pair_max_mismatches << " per primer\n";
     std::cout << "  Max 3-prime mm  : " << a.pair_max_3prime_mismatches << " per primer\n";
     std::cout << "  3-prime window  : " << a.pair_3prime_window << " bases\n";
@@ -1423,10 +1638,11 @@ static Args parse_args(int argc, char** argv) {
 
     std::cout << "\nDimer Parameters\n";
     std::cout << "  Dimer objectives: " << a.dimer_methods << "\n";
-    std::cout << "  Dimer rounds    : " << a.dimer_rounds << "\n";
     std::cout << "  Expand PDRs     : " << a.expand_affected_pdrs << " (+/-"
               << a.pdr_expansion_bases << " bp)\n";
-    std::cout << "  Expansion rounds: up to " << a.pdr_expansion_rounds << "\n";
+    std::cout << "  Expansion rounds: up to " << a.pdr_expansion_rounds << " dimer, "
+              << a.pdr_expansion_binding_rounds << " binding (tau resolution "
+              << a.pdr_expansion_binding_resolution << ")\n";
     std::cout << "  Adaptive landscape: " << a.dimer_landscape_adaptive << "\n";
     std::cout << "  Landscape budget: " << a.dimer_landscape_restarts << " restarts x "
               << a.dimer_landscape_iterations << " proposals per cutoff\n";
@@ -1438,8 +1654,34 @@ static Args parse_args(int argc, char** argv) {
                                          : a.dimer_select)
               << "\n";
     std::cout << "  Dimer bad %     : " << a.dimer_bad_percent << "\n";
-    if (a.dimer_dg_cutoff) {
+    if (a.dimer_bound_cutoff) {
+        std::cout << "  Dimer cutoff    : fraction bound > " << *a.dimer_bound_cutoff
+                  << " (= dG < " << *a.dimer_dg_cutoff << " cal/mol at "
+                  << a.dimer_temp_min.value_or(a.temp) << " C, " << a.dna_conc
+                  << " nM each primer)\n";
+    } else if (a.dimer_dg_cutoff) {
         std::cout << "  Dimer cutoff    : " << *a.dimer_dg_cutoff << " cal/mol\n";
+    }
+    if (a.dimer_weight == "topology") {
+        std::cout << "  Dimer weight    : topology (lambda linear " << a.dimer_lambda_linear
+                  << (a.dimer_lambda_linear == 1 ? ": equals best-structure dG" : "") << ")\n";
+    } else {
+        std::cout << "  Dimer weight    : best-structure (libthal best-structure dG; "
+                     "experimental)\n";
+    }
+    if (a.dimer_forbid_3prime_match || a.dimer_forbid_3prime_mismatch) {
+        std::cout << "  Forbidden 3'    :";
+        if (a.dimer_forbid_3prime_match) {
+            std::cout << " perfect 3'-3' match >= " << a.dimer_forbid_3prime_match << " nt;";
+        }
+        if (a.dimer_forbid_3prime_mismatch) {
+            std::cout << " 3'-3' overlap >= " << a.dimer_forbid_3prime_mismatch
+                      << " nt with <= 1 mismatch;";
+        }
+        std::cout << " forbidden pairs minimized before any other objective, self-matches "
+                     "dropped\n";
+    } else {
+        std::cout << "  Forbidden 3'    : off\n";
     }
     std::cout << "  dG window (C)   : " << a.dimer_temp_min.value_or(a.temp) << " to "
               << a.dimer_temp_max.value_or(a.temp) << " (minimum dG, cal/mol)\n";
@@ -1450,7 +1692,7 @@ static Args parse_args(int argc, char** argv) {
     std::cout << "  SA cooling      : " << std::exp(std::log(1e-6 / 1000.0) / double(a.iter))
               << " per proposal\n";
     std::cout << "  Dimer rank      : floor(edges * bad_percent / 100) + 1, per pool\n";
-    std::cout << "  Self-dimers     : excluded from objectives\n";
+    std::cout << "  Self-dimers     : scored in every dimer objective as a primer's loop edge\n";
     std::cout << "  Random seed     : " << a.seed << "\n";
 
     std::cout << "\nThermo parameters\n";
@@ -1472,6 +1714,7 @@ static Args parse_args(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    const auto run_start = fs::file_time_type::clock::now();
     bool help_requested = false;
     for (int i = 1; i < argc; ++i) {
         help_requested |= std::string(argv[i]) == "--help-all" ||
@@ -1532,23 +1775,30 @@ int main(int argc, char** argv) {
 
         Pipeline p;
 
-        if (!ctx.args.rate_file.empty()) {
+        if (ctx.args.baseline == "greedy") {
+            // Non-optimized benchmark panel; the final reports below still run.
+            p.add(std::make_unique<GreedyBaselineStage>());
+        } else if (!ctx.args.rate_file.empty()) {
             p.add(std::make_unique<PDRStage>());
             p.run(ctx);
+            bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
             return 0;
         }
 
-        p.add(std::make_unique<PDRStage>());
-        p.add(std::make_unique<PrimerSelStage>());
-        p.add(std::make_unique<OffTargetStage>());
-        p.add(std::make_unique<DimerStage>());
-        if (ctx.args.expand_affected_pdrs) {
-            p.add(std::make_unique<PDRExpansionStage>());
+        if (ctx.args.baseline != "greedy") {
+            p.add(std::make_unique<PDRStage>());
+            p.add(std::make_unique<PrimerSelStage>());
+            p.add(std::make_unique<OffTargetStage>());
+            p.add(std::make_unique<DimerStage>());
+            if (ctx.args.expand_affected_pdrs) {
+                p.add(std::make_unique<PDRExpansionStage>());
+            }
         }
         p.run(ctx);
 
         if (ctx.args.landscape_only) {
             std::cout << "Landscape-only run complete; no selected primer panel was produced.\n";
+            bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
             return 0;
         }
         {
@@ -1562,6 +1812,8 @@ int main(int argc, char** argv) {
                 ctx.args.dimer_temp_max.value_or(ctx.args.temp), ctx.args.output_file);
             save_solution(ctx.segments, ctx.solution_primers, ctx.args.output_file + ".bed");
             save_coverage_report(ctx.segments, ctx.solution_primers, ctx.args.output_file);
+            write_panel_summary_svg(ctx.args.output_file, ctx.args, ctx.segments,
+                                    ctx.solution_primers);
             std::size_t affected = 0;
             for (const auto& pair : ctx.solution_primers) {
                 affected += !pair.left.dimer_risk.partners.empty() +
@@ -1571,6 +1823,7 @@ int main(int argc, char** argv) {
                                    std::to_string(affected) + " affected primers; " +
                                    ctx.args.output_file + ".bed");
         }
+        bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
 
         return 0;
     } catch (const std::exception& e) {

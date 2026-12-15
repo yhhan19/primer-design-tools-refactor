@@ -1,5 +1,11 @@
 #include "utility.hpp"
 #include "thal.hpp"
+#include "dimer_topology_report.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <tuple>
 
 std::size_t read_fasta(const std::string& file_name, std::vector<std::string>& labels,
                        std::vector<std::string>& data) {
@@ -30,16 +36,6 @@ std::size_t read_fasta(const std::string& file_name, std::vector<std::string>& l
         }
     }
     fin.close();
-
-    std::size_t min, max = -1;
-    for (std::size_t i = 0; i < labels.size(); i++) {
-        if (min == -1 || data[i].size() < min) {
-            min = data[i].size();
-        }
-        if (max == -1 || data[i].size() > max) {
-            max = data[i].size();
-        }
-    }
 
     return labels.size();
 }
@@ -889,6 +885,10 @@ struct PoolDimerSummary {
     std::size_t affected_primers = 0;
     double severity = 0;
     double cutoff = 0;
+    // Selection tie-break terms of the final panel (see pool_selection_tooltip).
+    double load = 0, forbidden = 0;
+    double binding_min = 1, binding_sum = 0;
+    std::size_t binding_count = 0;
 };
 
 static std::map<std::size_t, PoolDimerSummary>
@@ -903,11 +903,20 @@ summarize_dimers(const std::vector<PrimerResult>& solution) {
         pool.affected_amplicons +=
             !pair.left.dimer_risk.partners.empty() || !pair.right.dimer_risk.partners.empty();
         pool.cutoff = *pair.left.dimer_risk.cutoff;
+        if (pair.msa.sequence_count) {
+            pool.binding_min = std::min(pool.binding_min, pair.msa.joint_bound_fraction);
+            pool.binding_sum += pair.msa.joint_bound_fraction;
+            ++pool.binding_count;
+        }
         for (const auto* primer : {&pair.left, &pair.right}) {
+            pool.load += primer->dimer_risk.load_share;
+            pool.forbidden += primer->dimer_risk.forbidden_share;
             pool.affected_primers += !primer->dimer_risk.partners.empty();
-            pool.bad_pairs += primer->dimer_risk.partners.size();
             for (const auto& partner : primer->dimer_risk.partners) {
-                pool.severity += *primer->dimer_risk.cutoff - partner.dg;
+                // A self-dimer is listed once; count it twice to survive the halving below.
+                const std::size_t times = partner.self ? 2 : 1;
+                pool.bad_pairs += times;
+                pool.severity += times * (*primer->dimer_risk.cutoff - partner.dg);
             }
         }
     }
@@ -916,6 +925,36 @@ summarize_dimers(const std::vector<PrimerResult>& solution) {
         entry.second.severity /= 2; // Each pair appears at both primer endpoints.
     }
     return pools;
+}
+
+// Hover text for a pool: the final panel's values of each min-affected-primers term,
+// in comparison order. Plain text; the writers escape it.
+static std::string pool_selection_tooltip(const PoolDimerSummary& pool) {
+    std::ostringstream text;
+    text << "Selection order (min-affected-primers), final panel:"
+         << "\n1. forbidden 3' matches: " << std::llround(pool.forbidden)
+         << "\n2. primers past the dimer cutoff: " << pool.affected_primers << "/" << 2 * pool.amplicons
+         << "\n3. dimer-load band: " << dimer_load_band(pool.load) << " (load "
+         << std::scientific << std::setprecision(2) << pool.load << std::defaultfloat
+         << " = sum of bound fractions, self-dimers included; band = floor(log10 load / "
+         << kDimerLoadBandDecades << "))";
+    if (pool.binding_count) {
+        text << std::fixed << std::setprecision(3)
+             << "\n4. pair binding, min: " << pool.binding_min
+             << "\n5. pair binding, mean: " << pool.binding_sum / pool.binding_count;
+    } else {
+        text << "\n4-5. pair binding: not evaluated";
+    }
+    return text.str();
+}
+
+static std::map<std::size_t, std::string>
+pool_selection_tooltips(const std::vector<PrimerResult>& solution) {
+    std::map<std::size_t, std::string> tips;
+    for (const auto& [pool, summary] : summarize_dimers(solution)) {
+        tips[pool] = pool_selection_tooltip(summary);
+    }
+    return tips;
 }
 
 void annotate_solution_dimers(const std::vector<SegmentContext>& segments,
@@ -965,8 +1004,10 @@ void annotate_solution_dimers(const std::vector<SegmentContext>& segments,
     report << "pool\tprimer_a\tprimer_b\tdg_cal_per_mol\tcutoff_cal_per_mol"
            << "\ttemp_min_c\ttemp_max_c\n"
            << std::setprecision(std::numeric_limits<double>::max_digits10);
+    // j == i is the primer's self-dimer, scored like a pair (as in the selection graph).
+    const double load_conc_nM = Thal::dna_conc_nM();
     for (std::size_t i = 0; i < primers.size(); ++i) {
-        for (std::size_t j = i + 1; j < primers.size(); ++j) {
+        for (std::size_t j = i; j < primers.size(); ++j) {
             auto& a = primers[i];
             auto& b = primers[j];
             if (a.pool != b.pool) {
@@ -975,6 +1016,18 @@ void annotate_solution_dimers(const std::vector<SegmentContext>& segments,
             const double dg = Thal::compute_dimer_worst_dg(a.sequence, b.sequence, min_c, max_c);
             if (!std::isfinite(dg)) {
                 throw std::runtime_error("Non-finite selected primer dimer score");
+            }
+            {
+                const double f = dimer_bound_fraction(dg, min_c, load_conc_nM, false);
+                const double forbidden = dg <= kForbiddenDimerDg / 2 ? 1.0 : 0.0;
+                const double share = i == j ? 1.0 : 0.5;
+                for (auto* end : {&a, &b}) {
+                    end->oligo->dimer_risk.load_share += share * f;
+                    end->oligo->dimer_risk.forbidden_share += share * forbidden;
+                    if (i == j) {
+                        break;
+                    }
+                }
             }
             for (auto endpoints : {std::make_pair(&a, &b), std::make_pair(&b, &a)}) {
                 auto& risk = endpoints.first->oligo->dimer_risk;
@@ -986,13 +1039,23 @@ void annotate_solution_dimers(const std::vector<SegmentContext>& segments,
             if (dg >= cutoff) {
                 continue;
             }
-            a.oligo->dimer_risk.partners.push_back({b.name, dg});
-            b.oligo->dimer_risk.partners.push_back({a.name, dg});
+            if (i == j) {
+                a.oligo->dimer_risk.partners.push_back({a.name, dg, true});
+            } else {
+                a.oligo->dimer_risk.partners.push_back({b.name, dg});
+                b.oligo->dimer_risk.partners.push_back({a.name, dg});
+            }
             report << a.pool << '\t' << a.name << '\t' << b.name << '\t' << dg << '\t' << cutoff
                    << '\t' << min_c << '\t' << max_c << '\n';
         }
     }
+    const double conc_nM = Thal::dna_conc_nM();
     for (auto& primer : primers) {
+        auto& risk = primer.oligo->dimer_risk;
+        risk.cutoff_fraction = dimer_bound_fraction(cutoff, min_c, conc_nM, false);
+        if (risk.worst_dg) {
+            risk.worst_fraction = dimer_bound_fraction(*risk.worst_dg, min_c, conc_nM, false);
+        }
         std::sort(primer.oligo->dimer_risk.partners.begin(),
                   primer.oligo->dimer_risk.partners.end(),
                   [](const DimerPartner& a, const DimerPartner& b) { return a.dg < b.dg; });
@@ -1024,6 +1087,37 @@ void annotate_solution_dimers(const std::vector<SegmentContext>& segments,
         throw std::runtime_error("Failed writing " + summary_path);
     }
     std::cout << "Dimer impact summary written to: " << summary_path << "\n";
+
+    // Hard 3' rules: report any forbidden pair the selection could not avoid.
+    const auto& rules = Thal::dimer_topology();
+    if (rules.forbid_perfect_3prime || rules.forbid_mismatch_window) {
+        std::size_t violations = 0;
+        for (std::size_t i = 0; i < primers.size(); ++i) {
+            for (std::size_t j = i; j < primers.size(); ++j) {
+                if (primers[i].pool != primers[j].pool) {
+                    continue;
+                }
+                const auto reason =
+                    Thal::dimer_forbidden_reason(primers[i].sequence, primers[j].sequence);
+                if (!reason.empty()) {
+                    ++violations;
+                    std::cerr << "Warning: forbidden 3' match in final panel (no alternative "
+                                 "found): pool "
+                              << primers[i].pool << ' ' << primers[i].name << " x "
+                              << primers[j].name << ": " << reason << "\n";
+                }
+            }
+        }
+        std::cout << "Forbidden 3' matches in final panel (" << output_prefix
+                  << "): " << violations << "\n";
+    }
+
+    std::vector<DimerReportPrimer> report_primers;
+    for (const auto& primer : primers) {
+        report_primers.push_back({primer.name, primer.sequence, primer.pool});
+    }
+    write_dimer_topology_svg(output_prefix, report_primers, cutoff, min_c, max_c,
+                             pool_selection_tooltips(solution));
 }
 
 void save_solution(std::vector<SegmentContext>& seg, std::vector<PrimerResult>& solution,
@@ -1151,47 +1245,29 @@ static std::string xml_escape(const std::string& text) {
     return escaped;
 }
 
+// Short scientific notation for bound fractions, e.g. 3.2e-04.
+static std::string fraction_text(double fraction) {
+    std::ostringstream text;
+    text << std::scientific << std::setprecision(1) << fraction;
+    return text.str();
+}
+
 static std::string dimer_tooltip(const PrimerDimerRisk& risk) {
     if (!risk.worst_dg) {
-        return "&#10;Dimer worst dG: NOT_EVALUATED";
+        return "&#10;Dimer worst bound fraction: NOT_EVALUATED";
     }
     std::ostringstream text;
-    text << "&#10;Dimer worst dG: " << std::fixed << std::setprecision(2) << *risk.worst_dg
-         << " cal/mol (selected same-pool primers)"
+    text << "&#10;Dimer worst bound fraction: "
+         << (risk.worst_fraction ? fraction_text(*risk.worst_fraction) : "unavailable")
+         << " (dG " << std::fixed << std::setprecision(0) << *risk.worst_dg
+         << " cal/mol; selected same-pool primers)"
          << "&#10;Dimer worst partner: " << xml_escape(risk.worst_partner);
     return text.str();
 }
 
-// Fixed three-colour scale, shared with scripts/svg_dimer.py: light grey at DIMER_COLOR_PALE_DG,
-// violet at the midpoint (the default -3000 cal/mol cutoff) and deep indigo at
-// DIMER_COLOR_DEEP_DG (ink), interpolated linearly between stops and clamped outside the range.
-constexpr double DIMER_COLOR_PALE_DG = -2000.0;
-constexpr double DIMER_COLOR_DEEP_DG = -4000.0;
-constexpr double DIMER_COLOR_STOPS[][3] = {{228, 228, 231}, {139, 92, 246}, {30, 27, 75}};
-constexpr std::size_t DIMER_COLOR_STOP_COUNT =
-    sizeof(DIMER_COLOR_STOPS) / sizeof(DIMER_COLOR_STOPS[0]);
-
+// Same log bound-fraction scale as the dimer-topology matrix; grey when unavailable.
 static std::string dimer_color(const PrimerDimerRisk& risk) {
-    if (!risk.worst_dg) {
-        return "#9ca3af";
-    }
-    const double position = std::clamp((DIMER_COLOR_PALE_DG - *risk.worst_dg) /
-                                           (DIMER_COLOR_PALE_DG - DIMER_COLOR_DEEP_DG),
-                                       0.0, 1.0) *
-                            (DIMER_COLOR_STOP_COUNT - 1);
-    const std::size_t segment =
-        std::min(DIMER_COLOR_STOP_COUNT - 2, static_cast<std::size_t>(position));
-    const double fraction = position - segment;
-    const auto& from = DIMER_COLOR_STOPS[segment];
-    const auto& to = DIMER_COLOR_STOPS[segment + 1];
-    std::ostringstream color;
-    color << "rgb(";
-    for (std::size_t channel = 0; channel < 3; ++channel) {
-        color << (channel ? "," : "")
-              << std::lround(from[channel] + (to[channel] - from[channel]) * fraction);
-    }
-    color << ')';
-    return color.str();
+    return risk.worst_fraction ? dimer_fraction_colour(*risk.worst_fraction) : "#9ca3af";
 }
 
 static std::string pair_msa_tooltip(const PairMsaMetrics& msa) {
@@ -1199,10 +1275,12 @@ static std::string pair_msa_tooltip(const PairMsaMetrics& msa) {
         return "&#10;Pair MSA status: NOT_EVALUATED";
     }
     std::ostringstream text;
-    text << std::fixed << std::setprecision(6)
+    text << std::fixed << std::setprecision(1)
          << "&#10;Pair MSA joint coverage: " << 100 * msa.joint_coverage << "%"
          << "&#10;Pair MSA exact 3-prime match: " << 100 * msa.joint_3prime_match << "%"
-         << "&#10;Pair MSA joint bound fraction: " << 100 * msa.joint_bound_fraction << "%"
+         << "&#10;Pair MSA bound fraction: left " << 100 * msa.left_bound_fraction << "%, right "
+         << 100 * msa.right_bound_fraction << "% (ranking uses the per-genome min: "
+         << 100 * msa.joint_bound_fraction << "%)"
          << std::defaultfloat << std::setprecision(10)
          << "&#10;Pair MSA binding reference: " << msa.binding_temperature_c << " C; "
          << msa.binding_concentration_nM << " nM each"
@@ -1243,17 +1321,90 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
     constexpr double X0 = 170.0;
     constexpr double PIXELS_PER_BASE = 2.0;
     constexpr double RIGHT_MARGIN = 50.0;
-    constexpr double ROW_HEIGHT = 105.0;
+    // Wrap long templates into rows of BASES_PER_ROW, keeping PIXELS_PER_BASE, so the
+    // panel stays about as wide as the other figures instead of one ~20,000 px strip.
+    constexpr std::size_t BASES_PER_ROW = 1000;
     constexpr double SEGMENT_HEADER_HEIGHT = 42.0;
-    std::size_t maximum_template_length = 0;
-    for (const auto& segment : segments) {
-        maximum_template_length = std::max(maximum_template_length, segment.tmpl.size());
+
+    // PDR windows, when PDR expansion wrote them for this prefix (<prefix>.pdr-windows.tsv);
+    // spans added relative to <base>.before-expansion.pdr-windows.tsv are highlighted.
+    struct PdrWindow {
+        std::size_t target = 0;
+        long long bounds[2][2] = {{0, 0}, {0, 0}};  // [left/right][start/end), half-open.
+    };
+    auto read_windows = [](const std::string& path) {
+        std::map<std::size_t, std::vector<PdrWindow>> windows;
+        std::ifstream in(path);
+        std::string line;
+        if (!in || !std::getline(in, line)) {
+            return windows;
+        }
+        while (std::getline(in, line)) {
+            std::istringstream row(line);
+            std::size_t segment = 0;
+            PdrWindow w;
+            if (row >> segment >> w.target >> w.bounds[0][0] >> w.bounds[0][1] >> w.bounds[1][0] >>
+                w.bounds[1][1]) {
+                windows[segment].push_back(w);
+            }
+        }
+        return windows;
+    };
+    std::string base_prefix = output_prefix;
+    for (const std::string suffix : {".expanded", ".before-expansion"}) {
+        if (base_prefix.size() > suffix.size() &&
+            base_prefix.compare(base_prefix.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            base_prefix.resize(base_prefix.size() - suffix.size());
+        }
     }
-    const double svg_width = std::max(
-        1500.0, X0 + RIGHT_MARGIN + std::max(1.0, maximum_template_length * PIXELS_PER_BASE));
-    const std::size_t total_rows = segments.size();
+    const auto pdr_windows = read_windows(output_prefix + ".pdr-windows.tsv");
+    const auto source_windows =
+        output_prefix == base_prefix + ".before-expansion"
+            ? decltype(pdr_windows){}
+            : read_windows(base_prefix + ".before-expansion.pdr-windows.tsv");
+    // One header line per widened PDR side: "<segment> target T left/right: a-b -> c-d".
+    std::vector<std::string> expansion_lines;
+    for (const auto& [segment, windows] : pdr_windows) {
+        const auto source = source_windows.find(segment);
+        if (source == source_windows.end()) {
+            continue;
+        }
+        for (const auto& w : windows) {
+            for (const auto& s : source->second) {
+                if (s.target != w.target) {
+                    continue;
+                }
+                for (int side = 0; side < 2; ++side) {
+                    if (s.bounds[side][0] != w.bounds[side][0] ||
+                        s.bounds[side][1] != w.bounds[side][1]) {
+                        std::ostringstream text;
+                        text << (segment < segments.size() ? segments[segment].name
+                                                           : std::to_string(segment))
+                             << " target " << w.target << ' ' << (side ? "right" : "left")
+                             << " PDR: " << s.bounds[side][0] << '-' << s.bounds[side][1]
+                             << " -> " << w.bounds[side][0] << '-' << w.bounds[side][1];
+                        expansion_lines.push_back(text.str());
+                    }
+                }
+            }
+        }
+    }
+    const double pdr_lane = 0.0;  // PDR windows share the pool rows (no extra lane).
+    const double ROW_HEIGHT = 120.0 + pdr_lane;
+    auto rows_for = [&](std::size_t length) {
+        return std::max<std::size_t>(1, (length + BASES_PER_ROW - 1) / BASES_PER_ROW);
+    };
+    std::size_t widest_row = 0;
+    std::size_t total_rows = 0;
+    for (const auto& segment : segments) {
+        widest_row = std::max(widest_row, std::min(segment.tmpl.size(), BASES_PER_ROW));
+        total_rows += rows_for(segment.tmpl.size());
+    }
+    const double svg_width =
+        std::max(1500.0, X0 + RIGHT_MARGIN + std::max(1.0, widest_row * PIXELS_PER_BASE));
     const auto pool_summaries = summarize_dimers(solution);
-    const double summary_height = 16.0 * pool_summaries.size();
+    const double summary_height =
+        16.0 * (pool_summaries.size() + (expansion_lines.empty() ? 0 : 1 + expansion_lines.size()));
     const double svg_height = 61.0 + summary_height + total_rows * ROW_HEIGHT +
                               segments.size() * (SEGMENT_HEADER_HEIGHT + 15.0);
 
@@ -1269,21 +1420,31 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
         << ".primer-tooltip .sequence{font-family:Consolas,monospace;white-space:pre}"
         << ".invalid{fill:#9ca3af;stroke:#dc2626;stroke-width:2}</style>\n"
         << "<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n"
-        << "<text x=\"20\" y=\"27\" class=\"title\">Multiplex amplicon coverage</text>\n"
+        << "<text x=\"20\" y=\"27\" class=\"title figure-title\">Multiplex amplicon "
+           "coverage</text>\n"
         << "<text x=\"430\" y=\"27\">Variation/missing: pale = conserved, red = variable or "
            "missing</text>\n"
-        << "<text x=\"20\" y=\"45\">Primer dimer severity: light grey to violet to ink = more "
-           "negative "
-           "worst dG; gray = unavailable</text>\n";
-    for (int step = 0; step <= 4; ++step) {
-        PrimerDimerRisk sample;
-        sample.worst_dg =
-            DIMER_COLOR_PALE_DG + (DIMER_COLOR_DEEP_DG - DIMER_COLOR_PALE_DG) * step / 4;
-        svg << "<rect class=\"dimer-scale\" x=\"" << 800 + step * 30
-            << "\" y=\"34\" width=\"30\" height=\"12\" fill=\"" << dimer_color(sample) << "\"/>\n";
+        << "<text x=\"20\" y=\"45\">Primer dimer severity: worst same-pool bound fraction, "
+           "light grey to violet to ink; gray = unavailable</text>\n";
+    // One swatch per decade of the shared log scale.
+    const int decades = static_cast<int>(kDimerColourLogMax - kDimerColourLogMin);
+    for (int step = 0; step <= decades; ++step) {
+        svg << "<rect class=\"dimer-scale\" x=\"" << 560 + step * 30
+            << "\" y=\"34\" width=\"30\" height=\"12\" fill=\""
+            << dimer_fraction_colour(std::pow(10.0, kDimerColourLogMin + step)) << "\"/>\n";
     }
-    svg << "<text x=\"960\" y=\"45\">" << DIMER_COLOR_PALE_DG << " to " << DIMER_COLOR_DEEP_DG
-        << " cal/mol (clamped outside); same-pool partners</text>\n";
+    std::optional<double> cutoff_fraction;
+    for (const auto& pair : solution) {
+        if (pair.left.dimer_risk.cutoff_fraction) {
+            cutoff_fraction = pair.left.dimer_risk.cutoff_fraction;
+            break;
+        }
+    }
+    svg << "<text x=\"" << 570 + (decades + 1) * 30 << "\" y=\"45\">1e"
+        << static_cast<int>(kDimerColourLogMin) << " to 1e"
+        << static_cast<int>(kDimerColourLogMax) << " (clamped outside)"
+        << (cutoff_fraction ? "; cutoff " + fraction_text(*cutoff_fraction) : std::string())
+        << "</text>\n";
     double summary_y = 63.0;
     for (const auto& entry : pool_summaries) {
         const auto& pool = entry.second;
@@ -1291,22 +1452,31 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
         for (const auto& pair : solution) {
             if (pair.pool == entry.first) {
                 for (const auto* primer : {&pair.left, &pair.right}) {
-                    if (primer->dimer_risk.worst_dg &&
-                        (!worst || *primer->dimer_risk.worst_dg < *worst)) {
-                        worst = primer->dimer_risk.worst_dg;
+                    if (primer->dimer_risk.worst_fraction &&
+                        (!worst || *primer->dimer_risk.worst_fraction > *worst)) {
+                        worst = primer->dimer_risk.worst_fraction;
                     }
                 }
             }
         }
-        svg << "<text x=\"20\" y=\"" << summary_y << "\">Pool " << entry.first << ": "
-            << 2 * pool.amplicons << " primers; worst dG ";
-        if (worst) {
-            svg << std::fixed << std::setprecision(2) << *worst << " cal/mol";
-        } else {
-            svg << "unavailable";
-        }
+        svg << "<text x=\"20\" y=\"" << summary_y << "\" style=\"cursor:help\">Pool "
+            << entry.first << ": " << 2 * pool.amplicons
+            << " primers; worst dimer bound fraction "
+            << (worst ? fraction_text(*worst) : "unavailable")
+            << " (hover: selection terms)<title>" << xml_escape(pool_selection_tooltip(pool))
+            << "</title>";
         svg << "</text>\n";
         summary_y += 16.0;
+    }
+    if (!expansion_lines.empty()) {
+        svg << "<text x=\"20\" y=\"" << summary_y << "\" font-weight=\"bold\" fill=\"#6d28d9\">"
+            << "PDR expansion (purple: span added relative to before expansion)</text>\n";
+        summary_y += 16.0;
+        for (const auto& line : expansion_lines) {
+            svg << "<text x=\"32\" y=\"" << summary_y << "\" fill=\"#6d28d9\">"
+                << xml_escape(line) << "</text>\n";
+            summary_y += 16.0;
+        }
     }
 
     tsv << "record\tsegment\tindex\tstart\tend\tlength\tpool\tvalid"
@@ -1471,22 +1641,24 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
             << template_length << " bp (" << std::fixed << std::setprecision(2) << coverage_percent
             << "%), gaps: " << gaps.size() << "</text>\n";
 
-        // Draw the entire template on one continuous axis. The SVG canvas is
-        // intentionally wider than the viewport so it can be inspected with
-        // horizontal scrolling at per-primer resolution.
-        constexpr std::size_t row_count = 1;
-        const double plot_width = std::max(1.0, template_length * PIXELS_PER_BASE);
+        // Wrap the template into rows of BASES_PER_ROW at a fixed PIXELS_PER_BASE (the
+        // last row is shorter). Amplicons and gaps are clipped at row edges; a primer is
+        // drawn whole in the row holding its start, overhanging into the right margin.
+        const std::size_t row_count = rows_for(template_length);
 
         for (std::size_t row = 0; row < row_count; ++row) {
-            const std::size_t row_start = 0;
-            const std::size_t row_end = template_length;
-            const std::size_t row_length = std::max<std::size_t>(1, row_end - row_start);
+            const std::size_t row_start = row * BASES_PER_ROW;
+            const std::size_t row_end = std::min(template_length, row_start + BASES_PER_ROW);
+            const double plot_width =
+                std::max(1.0, static_cast<double>(row_end - row_start) * PIXELS_PER_BASE);
             const double base_y = segment_top + SEGMENT_HEADER_HEIGHT + row * ROW_HEIGHT;
 
+            auto xraw = [&](std::size_t position) {
+                return X0 + PIXELS_PER_BASE * (static_cast<double>(position) -
+                                               static_cast<double>(row_start));
+            };
             auto xpos = [&](std::size_t position) {
-                const std::size_t clipped = std::min(row_end, std::max(row_start, position));
-                return X0 + plot_width * static_cast<double>(clipped - row_start) /
-                                static_cast<double>(row_length);
+                return xraw(std::min(row_end, std::max(row_start, position)));
             };
 
             svg << "<line x1=\"" << X0 << "\" y1=\"" << base_y << "\" x2=\"" << X0 + plot_width
@@ -1517,7 +1689,7 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
                 svg << "\"><title>Position " << pos << "; template "
                     << xml_escape(std::string(1, segment.tmpl[pos])) << "; variation " << std::fixed
                     << std::setprecision(4) << site.variation << "; missing " << site.missing
-                    << "; redness " << normalized << "; A/C/G/T " << site.counts[0] << "/"
+                    << "; A/C/G/T " << site.counts[0] << "/"
                     << site.counts[1] << "/" << site.counts[2] << "/" << site.counts[3]
                     << "</title></rect>\n";
             }
@@ -1534,14 +1706,75 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
                     << gap.second << " (" << gap.second - gap.first << " bp)</title></rect>\n";
             }
 
+            // PDR windows, drawn in the amplicon's own pool row behind its bar and primers
+            // (amplicons in one pool do not overlap): grey boxes; purple = span added by
+            // PDR expansion relative to before expansion.
+            const auto found_windows = pdr_windows.find(segment_id);
+            const auto source_found = source_windows.find(segment_id);
+            auto draw_windows = [&](const Amplicon& amp, double y) {
+                if (found_windows == pdr_windows.end()) {
+                    return;
+                }
+                const PdrWindow* w = nullptr;
+                for (const auto& candidate : found_windows->second) {
+                    if (amp.left_start >= std::size_t(std::max<long long>(0, candidate.bounds[0][0])) &&
+                        amp.left_end <= std::size_t(std::max<long long>(0, candidate.bounds[0][1]))) {
+                        w = &candidate;
+                    }
+                }
+                if (!w) {
+                    return;
+                }
+                const PdrWindow* s = nullptr;
+                if (source_found != source_windows.end()) {
+                    for (const auto& candidate : source_found->second) {
+                        if (candidate.target == w->target) {
+                            s = &candidate;
+                        }
+                    }
+                }
+                auto box = [&](long long a, long long b, const char* style, const std::string& tip) {
+                    const auto start = std::max<long long>(a, row_start);
+                    const auto end = std::min<long long>(b, row_end);
+                    if (start >= end) {
+                        return;
+                    }
+                    svg << "<rect x=\"" << xpos(start) << "\" y=\"" << y - 5 << "\" width=\""
+                        << std::max(1.0, xpos(end) - xpos(start)) << "\" height=\"22\" "
+                        << style << "><title>" << xml_escape(tip) << "</title></rect>\n";
+                };
+                for (int side = 0; side < 2; ++side) {
+                    const auto a = w->bounds[side][0], b = w->bounds[side][1];
+                    std::ostringstream tip;
+                    tip << "Amplicon " << amp.index << ' ' << (side ? "right" : "left")
+                        << " PDR (target " << w->target << "): " << a << '-' << b;
+                    const bool widened =
+                        s && (s->bounds[side][0] != a || s->bounds[side][1] != b);
+                    if (widened) {
+                        tip << " (before expansion " << s->bounds[side][0] << '-'
+                            << s->bounds[side][1] << ")";
+                    }
+                    box(a, b,
+                        "fill=\"#f1f5f9\" stroke=\"#94a3b8\" stroke-width=\"0.8\" "
+                        "stroke-dasharray=\"3,2\"",
+                        tip.str());
+                    if (widened) {
+                        const char* added = "fill=\"#c4b5fd\" stroke=\"#7c3aed\" stroke-width=\"0.8\"";
+                        box(a, std::min(b, s->bounds[side][0]), added, tip.str());
+                        box(std::max(a, s->bounds[side][1]), b, added, tip.str());
+                    }
+                }
+            };
+
             for (const Amplicon& amp : amplicons) {
                 const std::size_t visible_start = std::max(amp.start, row_start);
                 const std::size_t visible_end = std::min(amp.end, row_end);
+                const double y = base_y + pdr_lane + (amp.pool == 2 ? 68.0 : 41.0);
+                draw_windows(amp, y);  // A PDR can reach into a row the amplicon does not.
                 if (visible_start >= visible_end) {
                     continue;
                 }
 
-                const double y = base_y + (amp.pool == 2 ? 68.0 : 41.0);
                 const std::string cls = amp.valid ? (amp.pool == 2 ? "p2" : "p1") : "invalid";
                 svg << "<rect x=\"" << xpos(visible_start) << "\" y=\"" << y << "\" width=\""
                     << std::max(1.0, xpos(visible_end) - xpos(visible_start))
@@ -1591,9 +1824,9 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
                     return attributes.str();
                 };
 
-                if (amp.valid && amp.left_end > row_start && amp.left_start < row_end) {
-                    const double lx1 = xpos(amp.left_start);
-                    const double lx2 = xpos(amp.left_end);
+                if (amp.valid && amp.left_start >= row_start && amp.left_start < row_end) {
+                    const double lx1 = xraw(amp.left_start);
+                    const double lx2 = xraw(amp.left_end);
                     svg << "<polygon points=\"" << lx1 << "," << y - 3 << " " << lx1 << ","
                         << y + 15 << " " << lx2 << "," << y + 6 << "\" fill=\""
                         << dimer_color(amp.left.dimer_risk) << "\" class=\"primer\""
@@ -1610,9 +1843,9 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
                         << "\" text-anchor=\"middle\" class=\"primer-label\">L" << amp.index
                         << "</text>\n";
                 }
-                if (amp.valid && amp.right_end > row_start && amp.right_start < row_end) {
-                    const double rx1 = xpos(amp.right_start);
-                    const double rx2 = xpos(amp.right_end);
+                if (amp.valid && amp.right_start >= row_start && amp.right_start < row_end) {
+                    const double rx1 = xraw(amp.right_start);
+                    const double rx2 = xraw(amp.right_end);
                     svg << "<polygon points=\"" << rx2 << "," << y - 3 << " " << rx2 << ","
                         << y + 15 << " " << rx1 << "," << y + 6 << "\" fill=\""
                         << dimer_color(amp.right.dimer_risk) << "\" class=\"primer\""
@@ -1632,10 +1865,12 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
             }
 
             svg << "<text x=\"105\" y=\"" << base_y + 19 << "\">Variation</text>\n"
-                << "<text x=\"120\" y=\"" << base_y + 52 << "\" fill=\"#2563eb\">Pool 1</text>\n"
-                << "<text x=\"120\" y=\"" << base_y + 79 << "\" fill=\"#16a34a\">Pool 2</text>\n"
-                << "<text x=\"" << X0 << "\" y=\"" << base_y + 100 << "\">" << row_start
-                << "</text><text x=\"" << X0 + plot_width << "\" y=\"" << base_y + 100
+                << "<text x=\"120\" y=\"" << base_y + pdr_lane + 52
+                << "\" fill=\"#2563eb\">Pool 1</text>\n"
+                << "<text x=\"120\" y=\"" << base_y + pdr_lane + 79
+                << "\" fill=\"#16a34a\">Pool 2</text>\n"
+                << "<text x=\"" << X0 << "\" y=\"" << base_y + pdr_lane + 100 << "\">" << row_start
+                << "</text><text x=\"" << X0 + plot_width << "\" y=\"" << base_y + pdr_lane + 100
                 << "\" text-anchor=\"end\">" << row_end << " bp</text>\n";
         }
 
@@ -1651,8 +1886,11 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
 </g>
 <script><![CDATA[
 (function () {
-  const root = document.documentElement;
-  const tooltip = document.getElementById('primer-tooltip');
+  // Scope to the enclosing <svg>, so the script still works when the panel is
+  // nested inside the combined <prefix>.svg next to other coverage panels.
+  const script = document.currentScript;
+  const root = (script && script.closest && script.closest('svg')) || document.documentElement;
+  const tooltip = root.querySelector('.primer-tooltip');
   const box = tooltip.querySelector('rect');
   const text = tooltip.querySelector('text');
   const padding = 10;
@@ -1701,7 +1939,7 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
     tooltip.setAttribute('transform', `translate(${x},${y})`);
   }
 
-  document.querySelectorAll('.primer').forEach(function (primer) {
+  root.querySelectorAll('.primer').forEach(function (primer) {
     const title = primer.querySelector('title');
     if (!title) return;
     const detail = title.textContent;
@@ -1775,4 +2013,263 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
     std::cout << "Coverage plot written to: " << svg_name << "\n"
               << "Coverage audit written to: " << tsv_name << "\n"
               << "Site variation written to: " << variation_name << "\n";
+}
+
+
+namespace {
+
+struct SvgPart {
+    fs::path path;
+    std::string label;  // File name with "<prefix>." and ".svg" removed.
+    int group = 0;      // 0 = final panel, 1 = before expansion.
+    int rank = 0;       // Figure order within a group.
+    // Per-round and per-probe figures from PDR expansion (<prefix>.roundN.*,
+    // <prefix>.binding-*): summarized in expansion-changes.svg, not bundled.
+    bool intermediate = false;
+};
+
+// Read a numeric attribute from an SVG opening tag ("12", "12.5", "12px").
+std::optional<double> svg_attr_number(const std::string& tag, const std::string& name) {
+    const auto at = tag.find(" " + name + "=\"");
+    if (at == std::string::npos) return std::nullopt;
+    const auto begin = at + name.size() + 3;
+    try {
+        return std::stod(tag.substr(begin, tag.find('"', begin) - begin));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+}  // namespace
+
+void bundle_svgs(const std::string& output_prefix, fs::file_time_type since, bool keep_parts) {
+    const fs::path prefix_path(output_prefix);
+    const fs::path dir = prefix_path.has_parent_path() ? prefix_path.parent_path() : fs::path(".");
+    const std::string stem = prefix_path.filename().string() + ".";
+    const fs::path bundle_path = output_prefix + ".svg";
+    // Allow for coarse file-system timestamps (FAT/exFAT store 2 s).
+    since -= std::chrono::seconds(2);
+
+    std::vector<SvgPart> parts;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.size() <= stem.size() + 4 || name.compare(0, stem.size(), stem) != 0 ||
+            name.compare(name.size() - 4, 4, ".svg") != 0) {
+            continue;
+        }
+        if (entry.last_write_time() < since) continue;  // Left over from an earlier run.
+
+        SvgPart part{entry.path(), name.substr(stem.size(), name.size() - stem.size() - 4)};
+        part.intermediate = part.label.compare(0, 5, "round") == 0 ||
+                            part.label.compare(0, 8, "binding-") == 0;
+        std::string kind = part.label;
+        const std::string before = "before-expansion.";
+        if (kind.compare(0, before.size(), before) == 0) {
+            part.group = 1;
+            kind = kind.substr(before.size());
+        }
+        part.rank = kind == "summary"                  ? -1
+                    : kind == "coverage"               ? 0
+                    : kind == "dimer-topology"         ? 1
+                    : kind == "landscape"              ? 2
+                    : kind.compare(0, 4, "pool") == 0  ? 3
+                    : kind.compare(0, 9, "expanded.") == 0 ? 5
+                                                       : 4;
+        parts.push_back(std::move(part));
+    }
+    if (parts.empty()) return;
+    std::sort(parts.begin(), parts.end(), [](const SvgPart& a, const SvgPart& b) {
+        return std::tie(a.group, a.rank, a.label) < std::tie(b.group, b.rank, b.label);
+    });
+
+    // When PDR expansion left the panel unchanged (byte-identical BEDs), the
+    // before-expansion figures repeat the final ones: omit them and say so instead.
+    auto slurp = [](const fs::path& path) -> std::optional<std::string> {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return std::nullopt;
+        std::stringstream buffer;
+        buffer << in.rdbuf();
+        return buffer.str();
+    };
+    const auto final_bed = slurp(output_prefix + ".bed");
+    const auto before_bed = slurp(output_prefix + ".before-expansion.bed");
+    const bool before_unchanged = final_bed && before_bed && *final_bed == *before_bed;
+    bool before_omitted = false;
+    // An accepted expansion candidate is the final panel: its figures repeat the final ones.
+    const auto expanded_bed = slurp(output_prefix + ".expanded.bed");
+    const bool expanded_is_final = final_bed && expanded_bed && *final_bed == *expanded_bed;
+    // When expansion changed the panel, <prefix>.expansion-changes.svg (a diff, shown after
+    // the final figures) replaces the full before-expansion figures.
+    const bool have_changes = std::any_of(parts.begin(), parts.end(), [](const SvgPart& p) {
+        return p.label == "expansion-changes";
+    });
+
+    // Read every part first: full-width section bands need the final canvas width.
+    struct Panel {
+        const SvgPart* part;
+        std::string tag, inner;  // Opening <svg ...> tag and the rest through </svg>.
+        double width, height;
+    };
+    std::vector<Panel> panels;
+    double width = 0;
+    for (const auto& part : parts) {
+        if (part.intermediate) {
+            continue;
+        }
+        if (part.group == 1 && (before_unchanged || have_changes)) {
+            before_omitted = before_unchanged;
+            continue;
+        }
+        if (expanded_is_final && part.label.compare(0, 9, "expanded.") == 0) {
+            continue;
+        }
+        std::ifstream in(part.path, std::ios::binary);
+        std::stringstream buffer;
+        buffer << in.rdbuf();
+        const std::string text = buffer.str();
+
+        // Drop any <?xml ...?> / <!DOCTYPE ...> prologue: keep only the <svg> element.
+        const auto open = text.find("<svg");
+        const auto open_end = open == std::string::npos ? open : text.find('>', open);
+        const auto close = text.rfind("</svg>");
+        if (open_end == std::string::npos || close == std::string::npos || close < open_end) {
+            std::cerr << "Warning: skipping unreadable SVG " << part.path.string() << "\n";
+            continue;
+        }
+        const std::string tag = text.substr(open, open_end - open);
+        auto w = svg_attr_number(tag, "width");
+        auto h = svg_attr_number(tag, "height");
+        if ((!w || !h) && tag.find(" viewBox=\"") != std::string::npos) {
+            std::istringstream vb(tag.substr(tag.find(" viewBox=\"") + 10));
+            double x0, y0, vw, vh;
+            if (vb >> x0 >> y0 >> vw >> vh) {
+                if (!w) w = vw;
+                if (!h) h = vh;
+            }
+        }
+        std::string inner = text.substr(open_end, close + 6 - open_end);
+        // The section band names the figure, so drop the figure's own title text.
+        if (const auto mark = inner.find("figure-title"); mark != std::string::npos) {
+            const auto begin = inner.rfind("<text", mark);
+            const auto end = inner.find("</text>", mark);
+            if (begin != std::string::npos && end != std::string::npos) {
+                inner.erase(begin, end + 7 - begin);
+            }
+        }
+        panels.push_back({&part, tag, std::move(inner), w.value_or(1000), h.value_or(1000)});
+        width = std::max(width, panels.back().width);
+    }
+    if (panels.empty()) return;
+
+    // Human-readable section titles from the file suffix.
+    auto title_of = [](std::string label) {
+        const std::string before = "before-expansion.";
+        if (label.compare(0, before.size(), before) == 0) label = label.substr(before.size());
+        std::string prefix;
+        const std::string expanded = "expanded.";
+        if (label.compare(0, expanded.size(), expanded) == 0) {
+            prefix = "Expansion candidate: ";
+            label = label.substr(expanded.size());
+        }
+        if (label == "summary") return prefix + "Run summary, amplicon robustness, primer mismatches";
+        if (label == "expansion-changes") return prefix + "What PDR expansion changed";
+        if (label == "coverage") return prefix + "Coverage";
+        if (label == "dimer-topology") return prefix + "Dimer topology";
+        if (label == "landscape") return prefix + "Dimer cutoff landscape (all pools)";
+        if (label.compare(0, 4, "pool") == 0) {
+            const auto dot = label.find('.');
+            const std::string pool = label.substr(4, dot == std::string::npos ? dot : dot - 4);
+            const std::string rest = dot == std::string::npos ? "" : label.substr(dot + 1);
+            return prefix + "Pool " + pool + (rest == "landscape" ? " dimer cutoff landscape"
+                                                                  : " " + rest);
+        }
+        for (char& c : label) {
+            if (c == '.' || c == '-') c = ' ';
+        }
+        return prefix + label;
+    };
+    const char* group_title[] = {"Final panel", "Before PDR expansion"};
+
+    constexpr double kMargin = 24;       // Left/right inset of headers and frames.
+    constexpr double kGroupBand = 64;    // Dark band opening each group.
+    constexpr double kSectionBand = 52;  // Light band naming each figure.
+    constexpr double kPad = 16;          // Space between a band and its figure.
+    constexpr double kGap = 72;          // Space between sections.
+    const double canvas = width + 2 * kMargin;
+    std::ostringstream body;
+    body << std::fixed << std::setprecision(1);
+    double y = kMargin;
+    int group = -1;
+    std::size_t section = 0;
+    for (const auto& panel : panels) {
+        const auto& part = *panel.part;
+        if (part.group != group) {
+            if (group != -1) y += kGap / 2;
+            group = part.group;
+            body << "<rect x=\"0\" y=\"" << y << "\" width=\"" << canvas << "\" height=\""
+                 << kGroupBand << "\" fill=\"#0f172a\"/>\n"
+                 << "<text x=\"" << kMargin << "\" y=\"" << y + 43
+                 << "\" font-family=\"Arial, sans-serif\" font-size=\"32\" font-weight=\"bold\" "
+                    "fill=\"#ffffff\">"
+                 << group_title[std::min(group, 1)] << "</text>\n";
+            y += kGroupBand + kPad;
+        }
+        ++section;
+        body << "<g id=\"section-" << section << "\">\n"
+             << "<rect x=\"0\" y=\"" << y << "\" width=\"" << canvas << "\" height=\""
+             << kSectionBand << "\" fill=\"#e2e8f0\"/>\n"
+             << "<rect x=\"0\" y=\"" << y << "\" width=\"8\" height=\"" << kSectionBand
+             << "\" fill=\"#2563eb\"/>\n"
+             << "<text x=\"" << kMargin << "\" y=\"" << y + 35
+             << "\" font-family=\"Arial, sans-serif\" font-size=\"26\" font-weight=\"bold\" "
+                "fill=\"#0f172a\">"
+             << section << ". " << title_of(part.label)
+             << "<tspan font-size=\"15\" font-weight=\"normal\" fill=\"#475569\" dx=\"16\">"
+             << part.path.filename().string() << "</tspan></text>\n";
+        y += kSectionBand + kPad;
+        // Frame, then the original document as-is; nested <svg> keeps its own viewBox,
+        // styles and (scoped) tooltip script.
+        body << "<rect x=\"" << kMargin - 1 << "\" y=\"" << y - 1 << "\" width=\""
+             << panel.width + 2 << "\" height=\"" << panel.height + 2
+             << "\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"1\"/>\n"
+             << "<svg x=\"" << kMargin << "\" y=\"" << y << "\"" << panel.tag.substr(4)
+             << panel.inner << "\n</g>\n";
+        y += panel.height + kGap;
+    }
+    if (before_omitted) {
+        y += kGap / 2;
+        body << "<rect x=\"0\" y=\"" << y << "\" width=\"" << canvas << "\" height=\""
+             << kGroupBand << "\" fill=\"#0f172a\"/>\n"
+             << "<text x=\"" << kMargin << "\" y=\"" << y + 43
+             << "\" font-family=\"Arial, sans-serif\" font-size=\"32\" font-weight=\"bold\" "
+                "fill=\"#ffffff\">"
+             << group_title[1] << "</text>\n";
+        y += kGroupBand + kPad;
+        body << "<text x=\"" << kMargin << "\" y=\"" << y + 20
+             << "\" font-family=\"Arial, sans-serif\" font-size=\"20\" fill=\"#334155\">"
+                "Unchanged: PDR expansion kept the same amplicons and primers "
+                "(identical BED), so these figures are omitted.</text>\n";
+        y += 32 + kGap;
+    }
+    y -= kGap - kMargin;
+
+    const fs::path tmp = bundle_path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        out << std::fixed << std::setprecision(1);
+        out << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << canvas << "\" height=\""
+            << y << "\" viewBox=\"0 0 " << canvas << ' ' << y << "\">\n"
+            << "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n"
+            << body.str() << "</svg>\n";
+        if (!out) throw std::runtime_error("Cannot write " + bundle_path.string());
+    }
+    fs::rename(tmp, bundle_path);
+
+    if (!keep_parts) {
+        for (const auto& part : parts) fs::remove(part.path, ec);
+    }
+    std::cout << "  Figures: " << bundle_path.string() << " (" << panels.size() << " panels"
+              << (keep_parts ? "; separate SVGs kept" : "") << ")\n";
 }

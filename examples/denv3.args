@@ -1,0 +1,41 @@
+# DENV-3 per-serotype design on the Nextstrain corpus.
+#   mkdir -p results/denv-corpus && ./bin/dpro --args examples/denv3.args
+# Corpus: NC_* RefSeq as record 1 + Nextstrain genomes, <=5 per Nextclade
+# genotype, genome_coverage >=0.95, non-lab host. 175 sequences.
+
+input_file  = data/denv/corpus/denv3.trim.fasta
+output_file = results/denv-corpus/denv3
+
+# --- Assay: 380-420 bp, matching the Zika benchmark and DengueSeq's ~400 bp ---
+amplicon_min_length = 380
+amplicon_max_length = 420
+binding_temp = 60
+dimer_min_temp = 58
+dimer_max_temp = 62
+mv   = 50
+dv   = 1.5
+dntp = 0.6
+dna  = 200
+
+# --- Background screening: none yet ---
+# ref_file = data/denv/background.fasta
+
+# --- Variation handling ---
+# pair-binding, not the site-variation default: site-variation lost on all five
+# Zika seeds and fails outright on mixed input.
+pdr_objective = pair-binding
+# pair_max_mismatches = 2
+# pair_max_3prime_mismatches = 0
+# pair_3prime_window = 5
+
+# --- Dimers: no DENV landscape run yet, so the cutoff is the default ---
+# ./bin/dpro --args examples/denv3.args -o results/denv-corpus/landscape3 \
+#   --experimental --dimer-landscape-only --dimer-landscape-points 10
+# dimer_dg_cutoff = -3000
+dimer_restarts = 400
+dimer_iterations = 5000
+pdr_expansion_rounds = 1
+
+# --- Run ---
+threads = 8
+seed = 1

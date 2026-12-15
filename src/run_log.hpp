@@ -37,3 +37,18 @@ private:
 };
 
 void configure_run_log(const std::string& path, const std::string& console_mode);
+
+// For its lifetime, appends std::cout / std::cerr to `path` instead of the console and
+// run log, and suspends RunLogBlocks opened inside it (blocks opened before it are
+// unaffected). Used to keep repeated inner runs out of the console.
+class QuietScope {
+public:
+    explicit QuietScope(const std::string& path);
+    ~QuietScope();
+    QuietScope(const QuietScope&) = delete;
+    QuietScope& operator=(const QuietScope&) = delete;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};

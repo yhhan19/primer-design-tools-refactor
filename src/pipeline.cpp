@@ -1,7 +1,35 @@
 #include "pipeline.hpp"
 #include "run_log.hpp"
+#include "dimer_topology_report.hpp"
 
 namespace {
+// Apply --dimer-weight before any dimer energy is computed or cached.
+void configure_dimer_weight(const Args& args) {
+    Thal::DimerTopologyWeight weight;
+    weight.enabled = args.dimer_weight == "topology";
+    weight.lambda_linear = args.dimer_lambda_linear;
+    weight.forbid_perfect_3prime = args.dimer_forbid_3prime_match;
+    weight.forbid_mismatch_window = args.dimer_forbid_3prime_mismatch;
+    Thal::configure_dimer_topology(weight);
+}
+} // namespace
+
+namespace {
+// Best per-side and joint bound fractions among a target's scored candidate pairs.
+void set_candidate_bests(PairMsaMetrics& msa, const PrimerOutput& po) {
+    for (const auto& pair : po.pairs) {
+        if (!pair.msa.sequence_count) {
+            continue;
+        }
+        msa.best_left_bound_fraction =
+            std::max(msa.best_left_bound_fraction, pair.msa.left_bound_fraction);
+        msa.best_right_bound_fraction =
+            std::max(msa.best_right_bound_fraction, pair.msa.right_bound_fraction);
+        msa.best_joint_bound_fraction =
+            std::max(msa.best_joint_bound_fraction, pair.msa.joint_bound_fraction);
+    }
+}
+
 void print_aligned_rows(std::ostream& out, const std::vector<std::vector<std::string>>& rows) {
     if (rows.empty()) {
         return;
@@ -143,6 +171,7 @@ void PrimerSelStage::run(PipelineContext& ctx) {
 
     Thal::init(std::string(PRIMER3_PATH) + "/src/primer3_config", ctx.args.mv, ctx.args.dv,
                ctx.args.dntp, ctx.args.dna_conc, ctx.args.temp);
+    configure_dimer_weight(ctx.args);
 
     // ==============================================================
     // 1. Primer3 global settings
@@ -332,22 +361,24 @@ void PrimerSelStage::run(PipelineContext& ctx) {
         }
         msa_file
             << "rank\tleft_start\tright_start\tleft_reference_sequence\tright_reference_sequence"
-            << "\tjoint_coverage\tjoint_perfect_match\tjoint_3prime_match\tjoint_bound_"
+            << "\tjoint_coverage\tjoint_3prime_match\tjoint_bound_"
                "fraction\tbinding_temperature_c\tbinding_concentration_nM\tunknown_fraction\tmsa_"
-               "sequences\tkept\tretention_reason\tjoint_coverage_score\n";
+               "sequences\tkept\tretention_reason\tjoint_coverage_score"
+               "\tleft_bound_fraction\tright_bound_fraction\n";
         msa_file << std::setprecision(std::numeric_limits<double>::max_digits10);
         for (std::size_t rank = 0; rank < ranked_pairs.size(); ++rank) {
             const auto& pair = ranked_pairs[rank];
             const auto& m = pair.msa;
             msa_file << rank + 1 << '\t' << pair.left.start << '\t' << pair.right.start << '\t'
                      << pair.left.seq << '\t' << pair.right.seq << '\t' << m.joint_coverage << '\t'
-                     << m.joint_perfect_match << '\t' << m.joint_3prime_match << '\t'
+                     << m.joint_3prime_match << '\t'
                      << m.joint_bound_fraction << '\t' << m.binding_temperature_c << '\t'
                      << m.binding_concentration_nM << '\t' << m.unknown_fraction << '\t'
                      << m.sequence_count << '\t' << (rank < summary.msa_kept) << '\t'
                      << pair_msa_retention_reason(ranked_pairs, summary.msa_kept, rank,
                                                   relative_cutoff, ctx.args.pdr_objective)
-                     << '\t' << m.joint_coverage_score << '\n';
+                     << '\t' << m.joint_coverage_score << '\t' << m.left_bound_fraction
+                     << '\t' << m.right_bound_fraction << '\n';
         }
         msa_file.close();
         if (!msa_file) {
@@ -435,6 +466,7 @@ void OffTargetStage::run(PipelineContext& ctx) {
 
     Thal::init(std::string(PRIMER3_PATH) + "/src/primer3_config", ctx.args.mv, ctx.args.dv,
                ctx.args.dntp, ctx.args.dna_conc, ctx.args.temp);
+    configure_dimer_weight(ctx.args);
 
     // flatten all candidate_primers from all segments — track offsets
     std::vector<PrimerOutput> all_candidates;
@@ -571,13 +603,11 @@ void OffTargetStage::run(PipelineContext& ctx) {
 }
 
 void DimerStage::run(PipelineContext& ctx) {
-    if (ctx.args.dimer_rounds != 1) {
-        throw std::runtime_error("Dimer refinement rounds are disabled; use 1");
-    }
     seed_random(ctx.args.seed);
 
     Thal::init(std::string(PRIMER3_PATH) + "/src/primer3_config", ctx.args.mv, ctx.args.dv,
                ctx.args.dntp, ctx.args.dna_conc, ctx.args.temp);
+    configure_dimer_weight(ctx.args);
 
     const auto cache_directory =
         ctx.args.dimer_cache == "auto"
@@ -653,15 +683,6 @@ void DimerStage::run(PipelineContext& ctx) {
                     (ctx.args.dimer_landscape_points - 1));
         }
         const auto pool_prefix = ctx.args.output_file + ".pool" + std::to_string(pool_num);
-        std::ofstream refinement;
-        if (ctx.args.dimer_rounds > 1) {
-            refinement.open(pool_prefix + ".refinement.tsv");
-            if (!refinement) {
-                throw std::runtime_error("Cannot write refinement report");
-            }
-            refinement << "method\tround\tseed\tobjective\taffected_primers\taffected_amplicons"
-                       << "\tseverity_cal_per_mol\tcutoff_cal_per_mol\n";
-        }
         std::istringstream methods(ctx.args.dimer_methods);
         std::string method;
         std::string selected_method = ctx.args.dimer_select;
@@ -716,43 +737,24 @@ void DimerStage::run(PipelineContext& ctx) {
             weight_t objective;
             const auto begin = Clock::now();
             std::vector<index_t> solution;
-            for (std::size_t round = 0; round < ctx.args.dimer_rounds; ++round) {
-                // Preserve method-independent random starts when refinement is disabled.
-                const unsigned seed =
-                    static_cast<unsigned>(ctx.args.seed) + static_cast<unsigned>(round);
-                seed_random(seed);
-                g.set_search_seeds(seeds);
-                solution =
-                    method == "min-affected-primers"
-                        ? g.solve_affected_primers_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
-                                                      cooling, *cutoff, objective)
-                    : method == "min-affected-amplicons"
-                        ? g.solve_affected_amplicons_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
-                                                        cooling, *cutoff, objective)
-                    : cutoff ? g.solve_cutoff_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
-                                                 cooling, *cutoff, objective)
-                    : method == "sum"
-                        ? g.solve_sum_sa(ctx.args.dimer_restarts, sa_iter, init_temp, cooling,
-                                         objective)
-                        : g.solve_rank_bottleneck_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
-                                                     cooling, method == "min-max" ? 0 : allowed_bad,
-                                                     objective);
-                if (refinement.is_open()) {
-                    const auto risk_cutoff = cutoff.value_or(Args::default_dimer_dg_cutoff);
-                    const auto m = g.dimer_cutoff_metrics(solution, risk_cutoff);
-                    refinement << std::setprecision(17) << method << '\t' << round + 1 << '\t'
-                               << seed << '\t' << objective << '\t' << m.affected_primers << '\t'
-                               << m.affected_amplicons << '\t' << m.severity << '\t' << risk_cutoff
-                               << '\n';
-                }
-                seeds = {solution};
-                for (const auto& point : g.landscape()) {
-                    if (!point.solution.empty() &&
-                        std::find(seeds.begin(), seeds.end(), point.solution) == seeds.end()) {
-                        seeds.push_back(point.solution);
-                    }
-                }
-            }
+            // Each objective starts from --seed, so objectives are independent.
+            seed_random(ctx.args.seed);
+            g.set_search_seeds(seeds);
+            solution =
+                method == "min-affected-primers"
+                    ? g.solve_affected_primers_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
+                                                  cooling, *cutoff, objective)
+                : method == "min-affected-amplicons"
+                    ? g.solve_affected_amplicons_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
+                                                    cooling, *cutoff, objective)
+                : cutoff ? g.solve_cutoff_sa(ctx.args.dimer_restarts, sa_iter, init_temp, cooling,
+                                             *cutoff, objective)
+                : method == "sum"
+                    ? g.solve_sum_sa(ctx.args.dimer_restarts, sa_iter, init_temp, cooling,
+                                     objective)
+                    : g.solve_rank_bottleneck_sa(ctx.args.dimer_restarts, sa_iter, init_temp,
+                                                 cooling, method == "min-max" ? 0 : allowed_bad,
+                                                 objective);
             const auto ms = std::chrono::duration_cast<Ms>(Clock::now() - begin).count();
             if (cutoff) {
                 std::cout << "Pool " << pool_num << ": " << g.count_below_cutoff(solution, *cutoff)
@@ -789,12 +791,6 @@ void DimerStage::run(PipelineContext& ctx) {
             }
             main_search.complete(std::to_string(results.back().metrics.affected_primers) + "/" +
                                  std::to_string(g.get_K()) + " affected primers");
-        }
-        if (refinement.is_open()) {
-            refinement.close();
-            if (!refinement) {
-                throw std::runtime_error("Failed writing refinement report");
-            }
         }
         if (!landscape_cutoffs.empty()) {
             RunLogBlock landscape_block("Pool " + std::to_string(pool_num) + " landscape");
@@ -1029,6 +1025,7 @@ void DimerStage::run(PipelineContext& ctx) {
         }
         if (selected_pair != po.pairs.end()) {
             result.msa = selected_pair->msa;
+            set_candidate_bests(result.msa, po);
         }
         result.product_size = result.right.start - result.left.start + result.right.length;
         result.pdr_left = po.pdr_left;
@@ -1057,6 +1054,7 @@ void DimerStage::run(PipelineContext& ctx) {
         }
         if (selected_pair != po.pairs.end()) {
             result.msa = selected_pair->msa;
+            set_candidate_bests(result.msa, po);
         }
         result.product_size = result.right.start - result.left.start + result.right.length;
         result.pdr_left = po.pdr_left;
@@ -1230,5 +1228,180 @@ void Pipeline::run(PipelineContext& ctx) {
             }
         }
         stage_block.complete(summary);
+    }
+}
+
+void GreedyBaselineStage::run(PipelineContext& ctx) {
+    Thal::init(std::string(PRIMER3_PATH) + "/src/primer3_config", ctx.args.mv, ctx.args.dv,
+               ctx.args.dntp, ctx.args.dna_conc, ctx.args.temp);
+    configure_dimer_weight(ctx.args);
+
+    // Primer3 as in naive_panel.py: generic task, top pair only, product size
+    // amplicon_min_length..amplicon_max_length, the design stages' oligo settings.
+    p3_global_settings* pa = p3_create_global_settings();
+    p3_set_gs_primer_opt_size(pa, ctx.args.p3_opt_size);
+    p3_set_gs_primer_min_size(pa, ctx.args.p3_min_size);
+    p3_set_gs_primer_max_size(pa, ctx.args.p3_max_size);
+    p3_set_gs_primer_opt_tm(pa, ctx.args.p3_opt_tm);
+    p3_set_gs_primer_min_tm(pa, ctx.args.p3_min_tm);
+    p3_set_gs_primer_max_tm(pa, ctx.args.p3_max_tm);
+    p3_set_gs_primer_min_gc(pa, ctx.args.p3_min_gc);
+    p3_set_gs_primer_max_gc(pa, ctx.args.p3_max_gc);
+    pa->p_args.salt_conc = ctx.args.mv;
+    pa->p_args.divalent_conc = ctx.args.dv;
+    pa->p_args.dntp_conc = ctx.args.dntp;
+    pa->p_args.dna_conc = ctx.args.dna_conc;
+    pa->primer_task = generic;
+    pa->pick_left_primer = 1;
+    pa->pick_right_primer = 1;
+    pa->pick_internal_oligo = 0;
+    pa->num_return = 1;
+    pa->pr_min[0] = static_cast<int>(ctx.args.len_amp_min);
+    pa->pr_max[0] = static_cast<int>(ctx.args.len_amp);
+    pa->num_intervals = 1;
+
+    const auto prefix = ctx.args.output_file;
+    std::ofstream failed(prefix + ".failed.tsv");
+    if (!failed) {
+        p3_destroy_global_settings(pa);
+        throw std::runtime_error("Cannot write " + prefix + ".failed.tsv");
+    }
+    failed << "segment\tstart\tend\treason\n";
+    ctx.solution_primers.clear();
+    std::size_t calls = 0, gaps = 0;
+    auto end_of = [](const Oligo& o) { return long(o.start) + long(o.length); };
+
+    for (std::size_t sid = 0; sid < ctx.segments.size(); ++sid) {
+        const std::string& tmpl = ctx.segments[sid].tmpl;
+        const long n = long(tmpl.size());
+        const long W = long(ctx.args.len_PDR), amin = long(ctx.args.len_amp_min),
+                   amax = long(ctx.args.len_amp), pmin = long(ctx.args.p3_min_size);
+
+        // Primer3's top pair with the left primer in [ls, ls+lw) and the right in [rs, rs+rw).
+        auto pick = [&](long ls, long lw, long rs, long rw,
+                        std::string& explain) -> std::optional<PrimerResult> {
+            seq_args* sa = create_seq_arg();
+            sa->sequence = strdup(tmpl.c_str());
+            sa->sequence_name = strdup("baseline");
+            sa->ok_regions.any_left = 0;
+            sa->ok_regions.any_right = 0;
+            sa->ok_regions.any_pair = 0;
+            sa->ok_regions.count = 1;
+            sa->ok_regions.left_pairs[0][0] = int(ls);
+            sa->ok_regions.left_pairs[0][1] = int(lw);
+            sa->ok_regions.right_pairs[0][0] = int(rs);
+            sa->ok_regions.right_pairs[0][1] = int(rw);
+            ++calls;
+            std::optional<PrimerResult> result;
+            p3retval* retval = choose_primers(pa, sa);
+            if (!retval) {
+                explain = "choose_primers failed";
+            } else if (retval->per_sequence_err.data) {
+                explain = retval->per_sequence_err.data;
+            } else if (retval->best_pairs.num_pairs > 0) {
+                result = extract_all(retval, sa).pairs.front();
+            } else {
+                const char* e = p3_get_pair_array_explain_string(&retval->best_pairs);
+                explain = e ? e : "no pair";
+            }
+            if (retval) {
+                destroy_p3retval(retval);
+            }
+            destroy_seq_args(sa);
+            return result;
+        };
+        auto attempt = [&](long ls, long lw, long right_from,
+                           std::string& explain) -> std::optional<PrimerResult> {
+            ls = std::max(0L, ls);
+            lw = std::min(lw, n - ls);
+            if (lw < pmin || ls + amin > n || right_from >= n) {
+                explain = "no room";
+                return std::nullopt;
+            }
+            const long r_end = std::min(n, ls + lw + amax);
+            return pick(ls, lw, right_from, r_end - right_from, explain);
+        };
+        // Slide a W-nt left window forward from `from` until Primer3 returns a pair.
+        auto forward = [&](long from, std::string& explain) -> std::optional<PrimerResult> {
+            for (long ls = from; ls + amin <= n; ls += W) {
+                if (auto pair = attempt(ls, W, ls, explain)) {
+                    return pair;
+                }
+            }
+            return std::nullopt;
+        };
+        auto gap = [&](long start, long end, const std::string& reason) {
+            ++gaps;
+            failed << ctx.segments[sid].name << '\t' << start << '\t' << end << '\t' << reason
+                   << '\n';
+        };
+
+        std::optional<PrimerResult> prev, prev2;
+        std::size_t k = 0;
+        std::vector<PrimerResult> walk;
+        while (true) {
+            std::string explain;
+            std::optional<PrimerResult> pair;
+            if (!prev) {
+                pair = forward(0, explain);
+                if (!pair) {
+                    gap(0, n, explain);
+                    break;
+                }
+            } else {
+                // Next left primer ends before the previous right primer starts (no insert
+                // gap), after the previous left primer and after the same-pool amplicon
+                // two back; its right primer starts after the previous one.
+                const long r = long(prev->right.start);
+                const long left_end = std::max(end_of(prev->left), prev2 ? end_of(prev2->right) : 0L);
+                const long ls = std::max(r - W, left_end);
+                pair = attempt(ls, r - ls, r + 1, explain);
+                if (!pair && r - left_end < pmin) {
+                    explain = "no room between same-pool neighbours";
+                } else if (!pair && ls > left_end) {
+                    pair = attempt(left_end, r - left_end, r + 1, explain);
+                }
+                if (!pair) {
+                    pair = forward(r, explain);
+                    gap(r, pair ? end_of(pair->left) : n, explain);
+                    if (!pair) {
+                        break;
+                    }
+                }
+            }
+            ++k;
+            pair->pool = 1 + (k - 1) % 2;
+            pair->segment_id = sid;
+            pair->product_size = std::size_t(end_of(pair->right) - long(pair->left.start));
+            pair->pdr_left = pair->left.start;
+            pair->pdr_right = pair->right.start;
+            walk.push_back(*pair);
+            prev2 = prev;
+            prev = pair;
+            if (end_of(pair->right) >= n - W) {
+                break;
+            }
+        }
+
+        // Pair-MSA binding for the reports only (never used to pick primers).
+        PrimerOutput scored;
+        scored.pairs = walk;
+        scored.segment_id = sid;
+        if (!scored.pairs.empty()) {
+            score_candidate_pairs_msa(scored, ctx.segments[sid].sequences, ctx.args);
+        }
+        for (auto& pair : scored.pairs) {
+            ctx.solution_primers.push_back(pair);
+        }
+        std::cout << "Baseline (greedy) " << ctx.segments[sid].name << ": " << scored.pairs.size()
+                  << " amplicons\n";
+    }
+    p3_destroy_global_settings(pa);
+    failed.close();
+    std::cout << "Baseline (greedy): " << ctx.solution_primers.size() << " amplicons, " << gaps
+              << " uncovered spans, " << calls << " Primer3 calls; uncovered spans: " << prefix
+              << ".failed.tsv\n";
+    if (ctx.solution_primers.empty()) {
+        throw std::runtime_error("Baseline produced no amplicons");
     }
 }

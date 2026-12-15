@@ -1,0 +1,57 @@
+# DENV lab-panel design: 7 genomes spanning all four serotypes, one segment.
+#   ./bin/dpro --args examples/denv.args
+# Create results/denv-args first. Options after --args override this file.
+#
+# Scope note: as ONE file this asks for primers that bind across all four
+# serotypes. They are 65-70% identical, so expect a clean tiling with almost no
+# joint coverage (measured: 0.011 at 0 mismatches). For one multiplex panel of
+# serotype-SPECIFIC primers in shared pools, point input_file at a directory of
+# four aligned FASTAs instead -- see the commented line below.
+
+# --- Input / output ---
+input_file  = data/denv/denv.all.aligned.fasta   # 7 genomes, 10,773 columns
+# input_file  = data/denv/multiplex                # 4 per-serotype alignments = 4 segments
+output_file = results/denv-args/all4
+
+# --- Assay (same 380-420 bp range as the Zika benchmark, for comparability) ---
+amplicon_min_length = 380
+amplicon_max_length = 420
+binding_temp = 60
+dimer_min_temp = 58
+dimer_max_temp = 62
+mv   = 50
+dv   = 1.5
+dntp = 0.6
+dna  = 200
+
+# --- Background screening: none yet ---
+# A tiled assay run on mosquito or human material should eventually be screened
+# against that background; no DENV-appropriate reference is in the repo.
+# ref_file = data/denv/background.fasta
+# off_target_dg_cutoff = -15000
+# off_target_temp = 37
+
+# --- Variation handling ---
+# NOT the site-variation default: it fails on this input with "no positive
+# joint-binding candidate pairs for PDR 0", because a per-column risk score
+# cannot see the 3'-position and per-sequence-conjunction rules the pair stage
+# enforces. pair-binding completes and also won every Zika seed (0.82-0.86 vs
+# 0.80-0.80 train joint coverage, k=0).
+pdr_objective = pair-binding       # site-variation | pair-binding | coverage
+# pair_max_mismatches = 2          # defaults; "Claude outputs/eval_panel.py"
+# pair_max_3prime_mismatches = 0   # re-derives acceptance from these three
+# pair_3prime_window = 5
+
+# --- Dimers ---
+# No landscape run has been done for DENV yet. Before trusting a cutoff:
+#   ./bin/dpro --args examples/denv.args -o results/denv-args/landscape \
+#     --experimental --dimer-landscape-only --dimer-landscape-points 10
+# then re-run with --dimer-dg-cutoff <chosen>.
+# dimer_dg_cutoff = -3000
+dimer_restarts = 400
+dimer_iterations = 5000
+pdr_expansion_rounds = 1
+
+# --- Run ---
+threads = 8
+seed = 1                           # matches the benchmark runs

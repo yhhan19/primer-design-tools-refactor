@@ -98,5 +98,8 @@ std::pair<index_t, risk_t> BST::range_query(BSTNode* root, index_t lower, index_
 }
 
 std::pair<index_t, risk_t> BST::range_query(index_t lower, index_t upper) {
+    if (root == nullptr) {
+        return std::make_pair(index_t(0), risk_t(INF));
+    }
     return range_query(root, lower, upper);
 }

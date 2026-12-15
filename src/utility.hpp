@@ -61,6 +61,7 @@ extern "C" {
 struct DimerPartner {
     std::string primer_name;
     double dg;
+    bool self = false;  // The primer's own self-dimer: listed once, not at two endpoints.
 };
 
 struct PrimerDimerRisk {
@@ -68,7 +69,22 @@ struct PrimerDimerRisk {
     std::vector<DimerPartner> partners;
     std::optional<double> worst_dg; // All selected same-pool partners, independent of cutoff.
     std::string worst_partner;
+    // worst_dg and cutoff as bound fractions at --dimer-min-temp and --dna (as
+    // --dimer-bound-cutoff); set with worst_dg.
+    std::optional<double> worst_fraction;
+    std::optional<double> cutoff_fraction;
+    // This primer's share of its pool's dimer load (sum of bound fractions over all
+    // same-pool interactions) and forbidden 3' count: half of each pair, all of its
+    // self-dimer. Summed over a pool they give the selection's tie-break terms.
+    double load_share = 0;
+    double forbidden_share = 0;
 };
+
+// Dimer-load tie-break of min-affected-primers: load compared in log10 bands.
+constexpr double kDimerLoadBandDecades = 0.5;
+inline double dimer_load_band(double load) {
+    return std::floor(std::log10(std::max(load, 1e-12)) / kDimerLoadBandDecades);
+}
 
 struct Oligo {
     std::string seq;
@@ -82,7 +98,6 @@ struct Oligo {
 
 struct PairMsaMetrics {
     double joint_coverage = 0;
-    double joint_perfect_match = 0;
     double joint_3prime_match = 0;
     // Mean over all MSA rows of min(left fraction, right fraction).
     // Unknown rows or rows failing either terminal mismatch limit contribute 0.
@@ -95,6 +110,16 @@ struct PairMsaMetrics {
     // (see mismatch_tier_score); unknown rows contribute 0. Last, so aggregate
     // initializers of the fields above keep their order.
     double joint_coverage_score = 0;
+    // Mean over all MSA rows of each primer's own bound fraction (same 3-prime gating
+    // and unknown handling as joint_bound_fraction). Reported only; ranking uses the
+    // per-row minimum above.
+    double left_bound_fraction = 0;
+    double right_bound_fraction = 0;
+    // Best values among the target's candidate pairs offered to the dimer selection
+    // (set on the selected pair only): what the selection could have had.
+    double best_left_bound_fraction = 0;
+    double best_right_bound_fraction = 0;
+    double best_joint_bound_fraction = 0;
 };
 
 struct PrimerResult {
@@ -130,6 +155,7 @@ struct Result {
 struct Args {
     std::string log_file;
     std::string console_mode = "auto";
+    bool separate_svgs = false;  // Keep per-figure SVGs instead of only <output>.svg
     // std::string mode;
 
     std::string input_file;
@@ -142,7 +168,7 @@ struct Args {
     std::size_t len_PDR = 40;
     std::size_t pdr_min_candidates = 0;  // 0 = adaptive
     std::string pdr_search = "midpoint"; // fixed or midpoint
-    std::string pdr_objective = "site-variation";
+    std::string pdr_objective = "pair-binding";
     std::size_t pdr_top_primers = 5;
     std::size_t pdr_top_pairs = 5;
     std::size_t len_ru = 80;
@@ -172,9 +198,10 @@ struct Args {
     double p3_min_gc = 40.0;
     double p3_max_gc = 60.0;
     std::size_t num_return = 5;
-    double pair_keep_percent = 20.0;
     double pair_bound_relative_min = 0.5;
-    std::size_t pair_min_return = 5;
+    // Optional safety cap on pairs retained per PDR after the relative-bound filter;
+    // 0 = no cap (all eligible pairs). Replaces pair_keep_percent/pair_min_return.
+    std::size_t pair_max_return = 0;
     std::size_t pair_max_mismatches = 2;
     std::size_t pair_max_3prime_mismatches = 0;
     std::size_t pair_3prime_window = 5;
@@ -191,11 +218,21 @@ struct Args {
     double binding_temp = 60.0;
     // Dimer window defaults to 58-62 C, independently of non-dimer temp.
     static constexpr double default_dimer_dg_cutoff = -3000.0; // cal/mol
+    // Default cutoff objectives threshold, as equilibrium fraction bound (0.01%).
+    static constexpr double default_dimer_bound_cutoff = 0.0001;
     std::string dimer_methods = "min-affected-primers";
     bool expand_affected_pdrs = true;
     std::size_t pdr_expansion_bases = 20;
     std::size_t pdr_expansion_rounds = 1;
-    std::size_t dimer_rounds = 1;
+    // Binding search after the dimer rounds (0 = off): binary-search the largest relative
+    // binding floor tau with a clean panel, then widen the PDRs blocking tau + resolution;
+    // this many widenings at most.
+    std::size_t pdr_expansion_binding_rounds = 0;
+    // Binary-search resolution of tau (stop when hi - lo <= this; also the blocking probe).
+    double pdr_expansion_binding_resolution = 0.05;
+    // Non-optimized benchmark panel instead of the design stages: "off" or "greedy"
+    // (benchmark/naive_panel.py's greedy walk, Primer3's top pair at each step).
+    std::string baseline = "off";
     std::size_t dimer_landscape_points = 0;
     bool dimer_landscape_adaptive = false;
     bool landscape_only = false;
@@ -207,8 +244,22 @@ struct Args {
     std::string dimer_cache = "auto";
     std::string dimer_select;              // Empty selects the first listed method.
     std::optional<double> dimer_dg_cutoff; // cal/mol
+    // Fraction bound in (0,1). When set, dimer_dg_cutoff is derived from it after
+    // validation; the later of the two options given wins.
+    std::optional<double> dimer_bound_cutoff;
     double dimer_bad_percent =
         1.0; // Percentage of selected pool edges allowed below the rank threshold.
+    // Dimer edge weight: "topology" (default) = min(dG_any, dG_3'-anchored - RT ln
+    // lambda_linear), equal to dG_any at lambda_linear = 1; "best-structure" = libthal
+    // best-structure dG only (experimental; formerly "any"). Amplifiable 3' matches
+    // are excluded by the hard rules below. See Thal.
+    std::string dimer_weight = "topology";
+    double dimer_lambda_linear = 1.0;
+    // Hard 3' sequence rules (0 = off): forbid perfect 3'-3' matches of >= N nt, and
+    // 3'-3' overlaps of >= W nt with <= 1 mismatch. Forbidden pairs get an infinite-like
+    // penalty in selection; self-matches drop the candidate.
+    std::size_t dimer_forbid_3prime_match = 3;
+    std::size_t dimer_forbid_3prime_mismatch = 5;
     std::optional<double> dimer_temp_min = 58.0;
     std::optional<double> dimer_temp_max = 62.0;
 
@@ -347,6 +398,10 @@ void save_coverage_report(const std::vector<SegmentContext>& segments,
                           const std::vector<PrimerResult>& solution,
                           const std::string& output_prefix);
 
+// Stack every <output_prefix>.*.svg written at or after `since` into one
+// <output_prefix>.svg. The per-figure files are removed unless keep_parts is set.
+void bundle_svgs(const std::string& output_prefix, fs::file_time_type since, bool keep_parts);
+
 bool same_oligo(const Oligo& a, const Oligo& b);
 
 struct PairingStats {
@@ -369,11 +424,13 @@ PrimerVariantMatch assess_primer_variant(const Oligo& primer, const std::string&
                                          bool right, std::size_t terminal_window);
 // Per-sequence primer score for the coverage objective: 0 when the site fails the
 // mismatch limits (--pair-max-mismatches, --pair-max-3prime-mismatches), otherwise
-// 1 - w(m) with w(0) = 0 and w(m) = min(1, 0.05 * 4^(m-1)): 1, 0.95, 0.8, 0.2, ...
+// 1 - w(m) with w(0) = 0 and w(m) = min(1, 0.05 * 4^(m-1)): 1, 0.95, 0.8 for m = 0, 1, 2.
+// Larger m (0.2 at 3, 0 from 4) is reached only if --pair-max-mismatches is raised.
+// Primary score for --pdr-objective coverage; pair-binding uses it only as a tie-break.
 double mismatch_tier_score(const PrimerVariantMatch& match, const Args& args);
 // Pair ranking key used by retention, chosen by --pdr-objective: pair-binding ranks by
 // joint bound fraction, coverage by joint coverage score, other objectives by joint
-// coverage, then exact 3-prime match, then joint bound fraction.
+// coverage, then joint bound fraction (exact 3-prime match is reported, not ranked).
 bool pair_msa_ranks_before(const PrimerResult& a, const PrimerResult& b,
                            const std::string& objective);
 double pair_msa_bound_cutoff(const std::vector<PrimerResult>& pairs, const Args& args);
