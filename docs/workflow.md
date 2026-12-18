@@ -199,6 +199,25 @@ it is an error. Landscape-only writes the combined SVG and per-pool tables,
 omitting per-pool SVGs and primer witnesses. Normal landscape runs also write
 per-pool plots and `.landscape.primers.tsv` witnesses.
 
+## Pipeline structure
+
+The design state is (W, f): the PDR windows W and per-PDR binding floors f on the
+joint bound fraction. The candidate set C(W, f) (pairs generated in W that pass the
+Primer3, geometry, MSA and off-target restrictions and are at or above f) and the
+panel (the dimer selection from C(W, f)) are derived from it.
+
+- **Phase 0:** the initial PDR layout W0 per target.
+- **Phase 1, optimization on (W, f):** iteration 0 builds C(W0) (candidate
+  generation in every PDR window, off-target screening) and selects the first panel.
+  Moves then change (W, f) and reselect from C(W, f). Repair moves widen the PDRs of
+  primers past the dimer cutoff (accepted on the dimer terms); once the panel is
+  clean, binding moves raise f by progressive filling, widening then freezing the
+  PDRs that block it (see [Binding search](#binding-search)).
+
+Every widening runs the same steps: widen the windows, refresh C in the widened
+windows (generate, screen, append), select warm-started from the last accepted
+panel, then accept or roll back. With expansion off, phase 1 is iteration 0 alone.
+
 ## Expansion and warm starts
 
 Expansion defaults on for full midpoint panel runs. It defaults off for fixed
@@ -245,32 +264,49 @@ Dimer rounds widen PDRs to bring primers under the dimer cutoff and are accepted
 the dimer terms alone (forbidden 3' matches, then affected primers), so template
 binding may be relaxed to reach an acceptable dimer panel. The binding search runs
 only once that panel is clean, and uses the headroom under the cutoff to raise
-binding:
+binding. It is on by default (3 widenings) whenever expansion runs with
+`min-affected-primers`; `--pdr-expansion-binding-rounds 0` turns it off:
 
-1. Binary-search the largest relative binding floor tau, from
-   `--pair-min-relative-bound` up to 1, for which the candidate pool filtered at tau
-   (each PDR keeps pairs with joint bound fraction >= tau x its best pair) still gives
-   a clean panel: no forbidden pair, no affected primer, layout unchanged. The pool is
-   fixed during a search, so with an exact selection feasibility is monotone in tau.
-2. Select at tau_best + resolution and widen the PDRs of the primers that are
-   affected there (the dimer conflicts blocking the next step up), then search again.
-3. Stop when a search gains nothing (that widening is undone), tau reaches 1, a
-   widening adds no candidates, or `--pdr-expansion-binding-rounds` widenings are used.
+The search is progressive filling of per-PDR floors on the absolute joint bound
+fraction (each PDR keeps only pairs at or above its floor):
+
+1. All active PDRs share a common floor. Starting from the weakest selected pair,
+   bisect (resolution `--pdr-expansion-binding-resolution`, in bound fraction) for
+   the highest common floor at which a clean panel exists: no forbidden pair, no
+   affected primer, layout unchanged. Each PDR's floor is capped at its best pair;
+   a PDR whose best pair is reached is frozen there.
+2. Probe one step above that floor. The active PDRs with conflicts in that probe
+   are blocking: widen their PDRs once (one of `--pdr-expansion-binding-rounds`)
+   and search again. If the widening does not raise the floor, it is undone and
+   those PDRs are frozen at the current floor; the others keep rising. If only
+   frozen PDRs conflict in that probe (a short feasibility search can move one onto
+   a worse pair), the conflicts of the lowest failed bisection probe are used, then
+   a full-budget recheck; only if that also finds no active blocker are all
+   remaining PDRs frozen.
+3. Stop when every PDR is frozen.
+
+The weakest PDRs are lifted first (leximin-style): one hard PDR no longer caps the
+others. Probes are feasibility searches (they stop at the first clean panel and use
+a quarter of `--dimer-restarts`, at least 20) and are warm-started from the last
+clean panel; the final panel comes from one full selection under the final floors.
+With a heuristic selection the result is the best found, not a proven optimum.
 
 ```bash
 ./bin/dpro -i "$targets" -o "$out/binding" --pdr-expansion-binding-rounds 3 \
-  --pdr-expansion-binding-resolution 0.05
+  --pdr-expansion-binding-resolution 0.02
 ```
 
 The args-file keys are `pdr_expansion_binding_rounds` and
 `pdr_expansion_binding_resolution`. `<prefix>.binding-search.tsv` records every
-probe (search number, tau, clean, forbidden, affected, min/mean pair binding,
-candidate pairs) and ends with `tau0`, `resolution`, `tau_best` and the stop reason;
+probe (search number, floor, clean, forbidden, affected, min/mean pair binding,
+candidate pairs, active PDRs, probe kind `search`/`blocking`/`recheck`/`final`) and ends with
+`floor_start`, `floor_final`, `resolution`, `widenings`, `freeze_events` and the
+stop reason. `<prefix>.binding-floors.tsv` lists each PDR's best pair, final floor,
+selected pair binding and why it stopped (`at window best`, `blocked; ...`).
 `.expansion-rounds.tsv` records each widening with `step` `binding` and ends with
-`binding_tau`. The console shows one line per binding search (its probes as
-`tau+`/`tau-` for clean/not clean, and the tau gain) and one per widening; the
-inner runs are written to `<prefix>.expansion-details.log`. Since expansion can raise a PDR's best pair, tau is relative to the
-widened PDR; report the selected pairs' absolute bound fractions alongside it.
+`binding` (pair binding min/mean before -> after). The console shows one line per
+probe and per search, and one per widening; the inner runs are written to
+`<prefix>.expansion-details.log`.
 
 Each accepted pass carries forward its expanded window lengths, candidates and
 selected panel. Only currently affected or min-max bottleneck windows are

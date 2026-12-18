@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='dpro log ') as tmp:
     assert result.returncode==0,result.stderr
     archive=Path(str(plain)+'.log').read_text()
     assert '\x1b' not in archive and '\x1b' not in result.stdout
-    for token in ('Command executed:','Program Parameters','Running: PDR',
+    for token in ('Command executed:','Program Parameters','Running: Phase 0: PDR layout',
                   'Candidate pairs after MSA filtering','SA Search','Final panel reports',
                   'Full run log:'):
         assert token in archive,token
@@ -68,14 +68,13 @@ with tempfile.TemporaryDirectory(prefix='dpro log ') as tmp:
     output=terminal_run(command(live))
     assert '\x1b[?1049h' in output and '\x1b[?1049l' in output
     frames=output.split('\x1b[H\x1b[2J')
-    selection_frames=[frame for frame in frames if 'Running: [2/5] PrimerSelection' in frame]
+    selection_frames=[frame for frame in frames if 'Running: [2/2] Phase 1: optimization' in frame]
     assert selection_frames
     for frame in selection_frames:
         assert 'Search completed!' not in frame
-        assert '[done] [1/5] PDR' in frame
+        assert '[done] [1/2] Phase 0: PDR layout' in frame
     final=output.rsplit('\x1b[?1049l',1)[1]
-    assert '[done] [1/5] PDR' in final and '[done] [4/5] DimerMinimization' in final
-    assert '[done] [5/5] AffectedRegionExpansion' in final
+    assert '[done] [1/2] Phase 0: PDR layout' in final and '[done] [2/2] Phase 1: optimization' in final
     assert 'SA Search' not in final and 'Candidate pairs after MSA filtering' not in final
     live_archive=Path(str(live)+'.log').read_text()
     assert '\x1b' not in live_archive and 'Search completed!' in live_archive

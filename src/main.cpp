@@ -2,7 +2,7 @@
 #include "automaton.hpp"
 #include "risk_optimizer.hpp"
 #include "graph.hpp"
-#include "pipeline.hpp"
+#include "optimize.hpp"
 #include "run_log.hpp"
 #include "panel_summary.hpp"
 
@@ -23,6 +23,9 @@ static void print_usage(const char* prog, bool all = false) {
         << "  --log-file <file>  Full plain-text run log (default <output>.log)\n"
         << "  --console-mode <auto|live|plain>  Collapse completed blocks in live terminals; auto "
            "uses plain text when redirected\n"
+        << "  --log-detail <summary|full>  summary: key numbers per step; full: also per-PDR "
+           "pair rankings,\n"
+        << "                    per-restart search tables and graph progress (default summary)\n"
         << "                    Options/configurations apply in command-line order; later values "
            "override earlier ones.\n"
         << "                    Effective settings are saved to <output>.args.\n"
@@ -215,14 +218,13 @@ static void print_usage(const char* prog, bool all = false) {
            "bounded by alternating-pool layout (default 20)\n"
         << "  --pdr-expansion-rounds <1..5>  Maximum cumulative expansion passes; stop on no "
            "accepted improvement (default 1)\n"
-        << "  --pdr-expansion-binding-rounds <0..10>  Once the panel is clean: binary-search the "
-           "largest relative\n"
-        << "                           binding floor tau (from --pair-min-relative-bound to 1) "
-           "with a clean panel,\n"
-        << "                           then widen PDRs blocking tau + resolution; at most this many "
-           "widenings (default 0 = off)\n"
-        << "  --pdr-expansion-binding-resolution <(0,1)>  Binary-search resolution of tau "
-           "(default 0.05)\n"
+        << "  --pdr-expansion-binding-rounds <0..10>  Once the panel is clean: progressive filling of\n"
+        << "                           per-PDR floors on the joint bound fraction (raise the common\n"
+        << "                           floor of active PDRs while a clean panel exists; widen, then\n"
+        << "                           freeze, the PDRs that block it); at most this many widenings\n"
+        << "                           (default 3; 0 = off)\n"
+        << "  --pdr-expansion-binding-resolution <(0,1)>  Bisection resolution of the floor, in\n"
+        << "                           joint bound fraction (default 0.02)\n"
         << "  Original candidates are retained; final layout and configured objective are "
            "checked.\n"
         << "\nOther:\n"
@@ -485,6 +487,8 @@ static Args parse_args_file(const std::string& path, Args a, ParseState& state) 
             a.log_file = val;
         } else if (key == "console_mode") {
             a.console_mode = val;
+        } else if (key == "log_detail") {
+            a.log_detail = val;
         } else if (key == "separate_svgs") {
             if (val != "0" && val != "1") {
                 throw std::runtime_error("Invalid separate_svgs");
@@ -825,6 +829,7 @@ static void save_args(const Args& a, const std::string& path) {
         f << "log_file = " << a.log_file << "\n";
     }
     f << "console_mode = " << a.console_mode << "\n";
+    f << "log_detail = " << a.log_detail << "\n";
     f << "separate_svgs = " << a.separate_svgs << "\n";
     if (!a.ref_file.empty()) {
         f << "ref_file    = " << a.ref_file << "\n";
@@ -1013,6 +1018,8 @@ static Args parse_args(int argc, char** argv) {
             a.log_file = require_value(i, argc, argv, "--log-file");
         } else if (is_flag(cur, "--console-mode")) {
             a.console_mode = require_value(i, argc, argv, "--console-mode");
+        } else if (is_flag(cur, "--log-detail")) {
+            a.log_detail = require_value(i, argc, argv, "--log-detail");
         } else if (is_flag(cur, "--separate-svgs")) {
             a.separate_svgs = true;
         } else if (is_flag(cur, "-i")) {
@@ -1464,6 +1471,9 @@ static Args parse_args(int argc, char** argv) {
     if (a.console_mode != "auto" && a.console_mode != "live" && a.console_mode != "plain") {
         throw std::runtime_error("--console-mode must be auto, live or plain");
     }
+    if (a.log_detail != "summary" && a.log_detail != "full") {
+        throw std::runtime_error("--log-detail must be summary or full");
+    }
     if (a.num_return == 0) {
         throw std::runtime_error("--candidate-min-return must be at least 1");
     }
@@ -1529,10 +1539,12 @@ static Args parse_args(int argc, char** argv) {
         }
     }
     configure_run_log(a.log_file.empty() ? a.output_file + ".log" : a.log_file, a.console_mode);
+    set_log_detail_full(a.log_detail == "full");
     std::cout << "\nProgram Parameters\n";
     std::cout << "  Full log        : "
               << (a.log_file.empty() ? a.output_file + ".log" : a.log_file) << "\n";
     std::cout << "  Console mode    : " << a.console_mode << "\n";
+    std::cout << "  Log detail      : " << a.log_detail << "\n";
     std::cout << "  Input file      : " << a.input_file << "\n";
     std::cout << "  Output file     : " << a.output_file << "\n";
     if (a.baseline == "greedy") {
@@ -1641,7 +1653,7 @@ static Args parse_args(int argc, char** argv) {
     std::cout << "  Expand PDRs     : " << a.expand_affected_pdrs << " (+/-"
               << a.pdr_expansion_bases << " bp)\n";
     std::cout << "  Expansion rounds: up to " << a.pdr_expansion_rounds << " dimer, "
-              << a.pdr_expansion_binding_rounds << " binding (tau resolution "
+              << a.pdr_expansion_binding_rounds << " binding (floor resolution "
               << a.pdr_expansion_binding_resolution << ")\n";
     std::cout << "  Adaptive landscape: " << a.dimer_landscape_adaptive << "\n";
     std::cout << "  Landscape budget: " << a.dimer_landscape_restarts << " restarts x "
@@ -1722,15 +1734,15 @@ int main(int argc, char** argv) {
     }
     RunLog run_log(!help_requested);
     try {
-        PipelineContext ctx;
+        Design d;
         {
             RunLogBlock configuration("Configuration");
-            ctx.args = parse_args(argc, argv);
-            configuration.complete(ctx.args.help ? "help" : "settings saved");
+            d.args = parse_args(argc, argv);
+            configuration.complete(d.args.help ? "help" : "settings saved");
         }
 
-        if (ctx.args.help) {
-            print_usage(argv[0], ctx.args.help_all);
+        if (d.args.help) {
+            print_usage(argv[0], d.args.help_all);
             return 0;
         }
 
@@ -1738,8 +1750,8 @@ int main(int argc, char** argv) {
             RunLogBlock inputs("Load alignments");
             std::vector<std::string> fasta_files;
 
-            if (fs::is_directory(ctx.args.input_file)) {
-                for (auto& entry : fs::directory_iterator(ctx.args.input_file)) {
+            if (fs::is_directory(d.args.input_file)) {
+                for (auto& entry : fs::directory_iterator(d.args.input_file)) {
                     auto ext = entry.path().extension().string();
                     if (ext == ".fasta" || ext == ".fa") {
                         fasta_files.push_back(entry.path().string());
@@ -1748,13 +1760,13 @@ int main(int argc, char** argv) {
                 std::sort(fasta_files.begin(), fasta_files.end());
             } else {
                 // backward-compatible: single FASTA file
-                fasta_files.push_back(ctx.args.input_file);
+                fasta_files.push_back(d.args.input_file);
             }
 
-            ctx.segments.resize(fasta_files.size());
+            d.segments.resize(fasta_files.size());
 
             for (std::size_t i = 0; i < fasta_files.size(); ++i) {
-                auto& seg = ctx.segments[i];
+                auto& seg = d.segments[i];
                 seg.name = fs::path(fasta_files[i]).stem().string();
 
                 std::size_t n = read_fasta(fasta_files[i], seg.labels, seg.sequences);
@@ -1763,67 +1775,55 @@ int main(int argc, char** argv) {
                 }
 
                 seg.tmpl = msa_consensus(seg.sequences);
-                write_fasta(ctx.args.output_file + "." + seg.name + ".tmpl.fasta", {"template"},
+                write_fasta(d.args.output_file + "." + seg.name + ".tmpl.fasta", {"template"},
                             {seg.tmpl}, 80);
 
                 std::cout << "  [" << (i + 1) << "/" << fasta_files.size() << "] " << seg.name
                           << " — " << n << (n == 1 ? " sequence, " : " sequences, ")
                           << seg.tmpl.size() << " bp\n";
             }
-            inputs.complete(std::to_string(ctx.segments.size()) + " target(s)");
+            inputs.complete(std::to_string(d.segments.size()) + " target(s)");
         }
 
-        Pipeline p;
-
-        if (ctx.args.baseline == "greedy") {
+        if (d.args.baseline == "greedy") {
             // Non-optimized benchmark panel; the final reports below still run.
-            p.add(std::make_unique<GreedyBaselineStage>());
-        } else if (!ctx.args.rate_file.empty()) {
-            p.add(std::make_unique<PDRStage>());
-            p.run(ctx);
-            bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
+            baseline_only(d);
+        } else if (!d.args.rate_file.empty()) {
+            layout_only(d);
+            bundle_svgs(d.args.output_file, run_start, d.args.separate_svgs);
             return 0;
+        } else {
+            optimize(d);
         }
 
-        if (ctx.args.baseline != "greedy") {
-            p.add(std::make_unique<PDRStage>());
-            p.add(std::make_unique<PrimerSelStage>());
-            p.add(std::make_unique<OffTargetStage>());
-            p.add(std::make_unique<DimerStage>());
-            if (ctx.args.expand_affected_pdrs) {
-                p.add(std::make_unique<PDRExpansionStage>());
-            }
-        }
-        p.run(ctx);
-
-        if (ctx.args.landscape_only) {
+        if (d.args.landscape_only) {
             std::cout << "Landscape-only run complete; no selected primer panel was produced.\n";
-            bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
+            bundle_svgs(d.args.output_file, run_start, d.args.separate_svgs);
             return 0;
         }
         {
             RunLogBlock final_reports("Final panel reports");
-            print_solution(ctx.solution_primers);
+            print_solution(d.panel);
 
             annotate_solution_dimers(
-                ctx.segments, ctx.solution_primers,
-                ctx.args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff),
-                ctx.args.dimer_temp_min.value_or(ctx.args.temp),
-                ctx.args.dimer_temp_max.value_or(ctx.args.temp), ctx.args.output_file);
-            save_solution(ctx.segments, ctx.solution_primers, ctx.args.output_file + ".bed");
-            save_coverage_report(ctx.segments, ctx.solution_primers, ctx.args.output_file);
-            write_panel_summary_svg(ctx.args.output_file, ctx.args, ctx.segments,
-                                    ctx.solution_primers);
+                d.segments, d.panel,
+                d.args.dimer_dg_cutoff.value_or(Args::default_dimer_dg_cutoff),
+                d.args.dimer_temp_min.value_or(d.args.temp),
+                d.args.dimer_temp_max.value_or(d.args.temp), d.args.output_file);
+            save_solution(d.segments, d.panel, d.args.output_file + ".bed");
+            save_coverage_report(d.segments, d.panel, d.args.output_file);
+            write_panel_summary_svg(d.args.output_file, d.args, d.segments,
+                                    d.panel);
             std::size_t affected = 0;
-            for (const auto& pair : ctx.solution_primers) {
+            for (const auto& pair : d.panel) {
                 affected += !pair.left.dimer_risk.partners.empty() +
                             !pair.right.dimer_risk.partners.empty();
             }
-            final_reports.complete(std::to_string(ctx.solution_primers.size()) + " amplicons; " +
+            final_reports.complete(std::to_string(d.panel.size()) + " amplicons; " +
                                    std::to_string(affected) + " affected primers; " +
-                                   ctx.args.output_file + ".bed");
+                                   d.args.output_file + ".bed");
         }
-        bundle_svgs(ctx.args.output_file, run_start, ctx.args.separate_svgs);
+        bundle_svgs(d.args.output_file, run_start, d.args.separate_svgs);
 
         return 0;
     } catch (const std::exception& e) {

@@ -1,4 +1,4 @@
-"""Binding search after PDR expansion: option handling, audits and search invariants."""
+"""Binding search (progressive filling) after dimer repair: options, audits and invariants."""
 import csv
 from pathlib import Path
 import subprocess
@@ -62,55 +62,62 @@ with tempfile.TemporaryDirectory(prefix='binding search ') as directory:
         return prefix, result.stdout
 
     # Off by default: no search audit.
-    off, _ = run('off')
+    off, _ = run('off', '--pdr-expansion-binding-rounds', '0')
     assert not Path(str(off)+'.binding-search.tsv').exists()
 
     # A loose cutoff leaves headroom, so the search runs from a clean panel.
-    tau0, resolution = 0.5, 0.1
+    resolution = 0.1
     on, stdout = run('on', '--dimer-dg-cutoff', '-9000', '--pdr-expansion-binding-rounds', '2',
-                     '--pdr-expansion-binding-resolution', str(resolution),
-                     '--pair-min-relative-bound', str(tau0))
+                     '--pdr-expansion-binding-resolution', str(resolution))
     search_path = Path(str(on)+'.binding-search.tsv')
     assert search_path.exists()
     probes, info = rows(search_path), footer(search_path)
-    assert float(info['tau0']) == tau0 and float(info['resolution']) == resolution
-    tau_best = float(info['tau_best'])
-    assert tau0 <= tau_best <= 1
-    assert 'Binding search: tau' in stdout
-    # Inner runs go to the details log; the console keeps one line per search.
+    assert float(info['resolution']) == resolution
+    assert info['stop_reason'] != 'binding_skipped_dimer_cutoff_not_met'
+    floor_start, floor_final = float(info['floor_start']), float(info['floor_final'])
+    assert 0 <= floor_start <= floor_final <= 1
+    assert int(info['widenings']) <= 2
+    assert 'Binding search (progressive filling)' in stdout
+    assert 'Binding moves (progressive filling of per-PDR floors): pair binding min/mean' in stdout
+    # Inner runs go to the details log; the console keeps one line per probe and search.
     details = Path(str(on)+'.expansion-details.log')
     assert details.exists() and details.stat().st_size > 0
-    assert stdout.count('Binding search 0 (') >= 1
+    assert 'Bind mean' in stdout and 'Binding floors by window' in stdout  # probe and outcome tables
     # The bundle holds the final figures only; rounds are summarized in the changes figure.
     bundle = Path(str(on)+'.svg').read_text()
     assert '.round1.' not in bundle and '.binding-' not in bundle
     if 'expansion-changes.svg' in bundle:
-        assert 'Expansion rounds' in bundle and 'Binding search: tau' in bundle
-    assert info['stop_reason'] != 'binding_skipped_dimer_cutoff_not_met'
-    assert footer(str(on)+'.expansion-rounds.tsv')['binding_tau'] == info['tau_best']
+        assert 'Expansion rounds' in bundle and 'Binding search: floor' in bundle
+    assert 'binding' in footer(str(on)+'.expansion-rounds.tsv')
 
     searches = {}
     for probe in probes:
-        tau = float(probe['tau'])
-        assert tau0 < tau <= 1
-        assert probe['clean'] in ('0', '1') and probe['probe'] in ('search', 'blocking')
+        level = float(probe['floor'])
+        assert 0 <= level <= 1
+        assert probe['clean'] in ('0', '1')
+        assert probe['probe'] in ('search', 'blocking', 'recheck', 'final')
         if probe['clean'] == '1':
             assert probe['affected'] == '0' and probe['forbidden'] == '0'
         if probe['probe'] == 'search':
-            searches.setdefault(probe['search'], []).append((tau, probe['clean'] == '1'))
-    assert '0' in searches
-    for taus in searches.values():
-        # Bisection: at most ceil(log2((1 - tau0) / resolution)) probes, and every
-        # probe lies strictly inside the bracket left by the previous one.
-        assert len(taus) <= 3
-        lo, hi = tau0, 1.0
-        for tau, clean in taus:
-            assert lo < tau < hi
-            lo, hi = (tau, hi) if clean else (lo, tau)
-        assert hi - lo <= resolution + 1e-12
-    # tau_best is the best clean search probe, or tau0 if none gained.
-    best_clean = max((t for taus in searches.values() for t, c in taus if c), default=tau0)
-    if info['stop_reason'] != 'binding_nonmonotone_probe':
-        assert abs(tau_best - best_clean) < 1e-9 or tau_best == tau0
+            searches.setdefault(probe['search'], []).append((level, probe['clean'] == '1'))
+    for levels in searches.values():
+        # Bisection on [level, max best] <= [0, 1]: at most ceil(log2(1 / resolution))
+        # probes, each strictly above the previous clean level and below the last failure.
+        assert len(levels) <= 4
+        lo, hi = -1.0, 2.0
+        for level, clean in levels:
+            assert lo < level < hi
+            lo, hi = (level, hi) if clean else (lo, level)
+    # Floors never decrease below the start, never exceed a window's best pair, and the
+    # selected pair meets its window's floor.
+    floors = rows(str(on)+'.binding-floors.tsv')
+    assert floors
+    for row in floors:
+        best, floor, selected = (float(row[k]) for k in ('best_bound', 'floor', 'selected_bound'))
+        assert floor <= best + 1e-9
+        assert selected + 1e-9 >= floor
+        assert row['status'] in ('active', 'at window best', 'blocked; widening did not help',
+                                 'blocked; no wider candidates', 'blocked; widening budget used',
+                                 'no clean panel above level')
 
 print('binding search CLI ok')

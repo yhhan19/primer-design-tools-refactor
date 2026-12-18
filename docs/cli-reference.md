@@ -66,8 +66,8 @@ Energies are in **cal/mol**, temperatures in **°C**, lengths in **bp**.
 | Main search | `--dimer-restarts`, `--dimer-iterations`, `--seed` (`-S`) | 400 restarts, 5000 proposals per restart, seed 42 |
 | Expansion | `--pdr-expansion`, `--pdr-expansion-bases` | On for full midpoint runs, 20 bases per edge |
 | Expansion passes | `--pdr-expansion-rounds` | 1; configurable maximum of 1–5 with early stopping |
-| Binding search | `--pdr-expansion-binding-rounds` | 0 (off); 0–10 PDR widenings in the binding search after the dimer passes, `min-affected-primers` only |
-| Binding search resolution | `--pdr-expansion-binding-resolution` | 0.05; binary-search resolution of the relative binding floor tau, in (0,1) |
+| Binding search | `--pdr-expansion-binding-rounds` | 3; 0–10 PDR widenings in the binding search (progressive filling of per-PDR binding floors) after the dimer passes (0 = off), `min-affected-primers` only; runs only once the panel is clean |
+| Binding search resolution | `--pdr-expansion-binding-resolution` | 0.02; bisection resolution of the per-PDR floors (progressive filling), in joint bound fraction, in (0,1) |
 | Cache | `--dimer-cache` | `auto` |
 | Concentrations | `--mv`, `--dv`, `--dntp`, `--dna` | 50, 1.5, 0.6 mM; 200 nM DNA |
 | Off-target temperature | `--off-target-temp` | 37 |

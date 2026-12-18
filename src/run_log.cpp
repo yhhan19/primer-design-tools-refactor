@@ -457,3 +457,15 @@ QuietScope::~QuietScope() {
     std::cerr.rdbuf(impl_->err);
     current_log = impl_->log;
 }
+
+namespace {
+bool g_log_detail_full = false;
+}
+
+void set_log_detail_full(bool full) {
+    g_log_detail_full = full;
+}
+
+bool log_detail_full() {
+    return g_log_detail_full;
+}

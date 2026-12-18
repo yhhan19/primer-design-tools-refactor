@@ -25,6 +25,14 @@ struct DimerLandscapePoint {
 class KPartiteGraph {
 public:
     void set_search_seeds(const std::vector<std::vector<index_t>>& seeds);
+    // Feasibility mode (min-affected-primers only): stop the search as soon as a
+    // panel with no forbidden pair and no affected primer is found.
+    void set_stop_when_clean(bool stop) { stop_when_clean = stop; }
+    // Restart statistics of the last cutoff-objective search.
+    struct SearchStats {
+        std::size_t restarts = 0, best_restart = 0, improvements = 0;
+    };
+    const SearchStats& last_search() const { return last_search_stats; }
     void enable_landscape(const std::vector<double>& cutoffs);
     void enable_adaptive_landscape(double min_cutoff, double max_cutoff);
     void finalize_landscape();
@@ -122,6 +130,8 @@ public:
 
 private:
     std::vector<std::vector<index_t>> search_seeds;
+    bool stop_when_clean = false;
+    SearchStats last_search_stats;
     std::vector<DimerLandscapePoint> landscape_points;
     bool adaptive_landscape = false;
     double landscape_min = 0, landscape_max = 0;

@@ -589,7 +589,7 @@ bool write_expansion_changes_svg(const std::string& output_prefix, const Args& a
     for (const auto& row : searches_tsv.rows) {
         if (field(row, "probe") != "search") continue;
         auto& entry = searches[std::stoi(field(row, "search"))];
-        const double tau = std::stod(field(row, "tau"));
+        const double tau = std::stod(field(row, "floor"));
         const bool clean = field(row, "clean") == "1";
         std::ostringstream item;
         item << std::fixed << std::setprecision(3) << tau << (clean ? "\u2713" : "\u2717");
@@ -662,7 +662,7 @@ bool write_expansion_changes_svg(const std::string& output_prefix, const Args& a
             if (binding) {
                 result = result == "grown" ? "widened PDRs of blocking primers" : result;
                 if (i == last_binding && stop == "binding_expansion_no_gain") {
-                    result += " (undone: no tau gain)";
+                    result += " (undone: no floor gain)";
                 }
             }
             const std::string before = field(row, "pool1_before") + " / " +
@@ -675,7 +675,7 @@ bool write_expansion_changes_svg(const std::string& output_prefix, const Args& a
                 << "\">" << esc(result) << "</text>\n";
             if (binding) {
                 svg << "<text x=\"" << rx[3] << "\" y=\"" << ry << "\">" << esc(before)
-                    << " at the blocking tau</text>\n";
+                    << " at the blocking floor</text>\n";
             } else {
                 cell(rx[3], ry, before, after);
             }
@@ -687,24 +687,25 @@ bool write_expansion_changes_svg(const std::string& output_prefix, const Args& a
     // 0b. Binding search.
     if (!searches.empty()) {
         const std::vector<double> sx = {16, 90, 640, 900};
-        const std::string tau0 = field(searches_tsv.meta, "tau0");
+        const std::string floor_start = field(searches_tsv.meta, "floor_start");
         auto fixed3 = [](const std::string& text) {
             if (text.empty()) return text;
             std::ostringstream out;
             out << std::fixed << std::setprecision(3) << std::stod(text);
             return out.str();
         };
-        const std::string tau_best = fixed3(field(searches_tsv.meta, "tau_best"));
+        const std::string floor_final = fixed3(field(searches_tsv.meta, "floor_final"));
         svg << "<text x=\"16\" y=\"" << search_top - 4
-            << "\" font-size=\"15\" font-weight=\"bold\">Binding search: tau "
-            << esc(fixed3(tau0)) << " \u2192 " << esc(tau_best) << " (stop: "
+            << "\" font-size=\"15\" font-weight=\"bold\">Binding search: floor "
+            << esc(fixed3(floor_start)) << " \u2192 " << esc(floor_final) << " (stop: "
             << esc(field(searches_tsv.meta, "stop_reason"))
-            << "; tau = keep pairs \u2265 tau \u00d7 best pair in their PDR)</text>\n";
+            << "; progressive filling: floor = minimum joint bound fraction of the "
+               "active PDRs)</text>\n";
         header(search_top + kLine, {{sx[0], "Search"}, {sx[1], "Probes (\u2713 clean, \u2717 not)"},
-                                    {sx[2], "Best clean tau"},
+                                    {sx[2], "Best clean floor"},
                                     {sx[3], "Pair binding min / mean"}});
         double sy = search_top + 2 * kLine + 4;
-        double previous = tau0.empty() ? 0 : std::stod(tau0);
+        double previous = floor_start.empty() ? 0 : std::stod(floor_start);
         for (const auto& [index, entry] : searches) {
             const bool gain = entry.best > previous + 1e-12;
             std::ostringstream best;

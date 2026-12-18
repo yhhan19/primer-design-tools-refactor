@@ -26,12 +26,14 @@ def bed(path):
 
 with tempfile.TemporaryDirectory(prefix="dpro expansion ") as tmp:
     tmp = Path(tmp)
-    base = [binary, "--experimental", "--separate-svgs", "-i", str(source), "--dimer-iterations", "5", "--dimer-objectives", "min-affected-primers"]
+    # Dimer repair only: binding moves (on by default) are covered by test_binding_search_cli.
+    base = [binary, "--experimental", "--separate-svgs", "-i", str(source), "--dimer-iterations", "5", "--dimer-objectives", "min-affected-primers",
+            "--pdr-expansion-binding-rounds", "0"]
 
     def run(prefix, extra=()):
         result = subprocess.run(base + ["-o", str(prefix)] + list(extra),
                                 cwd=root, capture_output=True, text=True)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 0, result.stderr[-2000:] + result.stdout[-2000:]
         return result
 
     disabled = tmp / "disabled"
@@ -41,7 +43,10 @@ with tempfile.TemporaryDirectory(prefix="dpro expansion ") as tmp:
 
     no_affected = tmp / "no affected"
     run(no_affected, ["--dimer-dg-cutoff", "-10000"])
-    assert "# status\tno_new_compatible_pairs" in Path(str(no_affected) + ".expansion.tsv").read_text()
+    # A clean panel has no blockers: the loop stops without widening anything.
+    rounds_footer = Path(str(no_affected) + ".expansion-rounds.tsv").read_text()
+    assert "# stop_reason\tno_affected_primers" in rounds_footer
+    assert "# completed_rounds\t0" in rounds_footer
     assert bed(str(no_affected) + ".bed") == bed(str(no_affected) + ".before-expansion.bed")
 
     # A small background still exercises both initial and expansion-specific screening.
@@ -52,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix="dpro expansion ") as tmp:
                             "--dimer-landscape-points", "2", "--dimer-landscape-restarts", "2",
                             "--dimer-landscape-iterations", "5",
                             "-r", str(reference), "-C", "1000", "-B", "1000", "-t", "1"])
-    assert result.stdout.count("Running: AffectedRegionExpansion") == 1
+    assert result.stdout.count("Running: Phase 1: optimization") == 1
     assert "# status\taccepted" in Path(str(accepted) + ".expansion.tsv").read_text()
     audit_lines = [line for line in Path(str(accepted) + ".expansion.tsv").read_text().splitlines()
                    if not line.startswith("#")]

@@ -38,6 +38,12 @@ private:
 
 void configure_run_log(const std::string& path, const std::string& console_mode);
 
+// --log-detail: summary (default) prints each step's key numbers and decisions;
+// full also prints per-PDR pair rankings, per-restart search tables and dimer-graph
+// construction progress.
+void set_log_detail_full(bool full);
+bool log_detail_full();
+
 // For its lifetime, appends std::cout / std::cerr to `path` instead of the console and
 // run log, and suspends RunLogBlocks opened inside it (blocks opened before it are
 // unaffected). Used to keep repeated inner runs out of the console.

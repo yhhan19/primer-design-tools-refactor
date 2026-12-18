@@ -1,0 +1,109 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\algnewcommand{\LineComment}[1]{\State \(\triangleright\) \textit{#1}}
+\algnewcommand\algorithmicinput{\textbf{Input:}}
+\algnewcommand\Input{\item[\algorithmicinput]}
+\algnewcommand\algorithmicoutput{\textbf{Output:}}
+\algnewcommand\Output{\item[\algorithmicoutput]}
+
+\begin{document}
+
+\paragraph{Notation.}
+$\mathcal{G}$: aligned target genomes. A panel has one primer pair per window $j=1,\dots,n$; windows alternate between two pools.
+For an oligo $o$ and genome $g$, $b_g(o)\in[0,1]$ is the fraction of $o$ bound at its site in $g$ (two-state duplex equilibrium at the binding temperature and the per-primer concentration), and $b_g(o)=0$ if the site has a mismatch in the $3'$-terminal $w$ nt.
+The joint binding of a pair $p=(l,r)$ is
+\[
+  q(p)=\frac{1}{|\mathcal{G}|}\sum_{g\in\mathcal{G}}\min\bigl(b_g(l),\,b_g(r)\bigr).
+\]
+A pair of oligos is \emph{forbidden} if their $3'$ ends match perfectly over $\ge 3$ nt or overlap over $\ge 5$ nt with at most one mismatch; a primer is \emph{affected} if it forms a dimer bound above $\theta$ (0.01\%) with a primer of its pool (including itself).
+State: windows $W=(W_1,\dots,W_n)$ and floors $f=(f_1,\dots,f_n)$; the candidate set is
+\[
+  C(W,f)=\Bigl\{\,C_j=\{p\in\mathrm{Pairs}(W_j):\ q(p)\ge \rho\cdot\max_{p'\in\mathrm{Pairs}(W_j)} q(p'),\ q(p)\ge f_j\}\Bigr\}_{j=1}^{n}.
+\]
+$\mathrm{conf}(P)=(\#\text{forbidden pairs},\ \#\text{affected primers})$, compared lexicographically; $P$ is \emph{clean} if $\mathrm{conf}(P)=(0,0)$.
+
+\begin{algorithm}[h]
+\caption{$\Delta$-PRO}
+\label{alg:dpro}
+\begin{algorithmic}[1]
+\Input alignment $\mathcal{G}$; amplicon length range; Primer3 limits; $\rho$, $\theta$, $\delta$; budgets $R$ (repair), $B$ (binding)
+\Output panel $P$ (one pair per window, two pools), state $(W,f)$
+\LineComment{Phase 0: layout}
+\State $O\gets$ Primer3 oligos on the consensus of $\mathcal{G}$
+\State $O\gets\{o\in O:\ (o,o)\text{ not forbidden}\}$ \Comment{a self-forbidden primer can never be in a clean panel}
+\State compute $b_g(o)$ for all $o\in O$, $g\in\mathcal{G}$
+\State $W^{0}\gets\textsc{Layout}(O)$ \Comment{bisection on a cost threshold; window cost $1-\bar q$ of its best pairs}
+\LineComment{Phase 1: optimization on $(W,f)$}
+\State $(P,W,f)\gets\textsc{Loop}(W^{0},\,f=\mathbf{0})$ \Comment{Algorithm~\ref{alg:loop}}
+\State \Return $P,(W,f)$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
+\caption{\textsc{Loop}: every iteration runs the same six steps}
+\label{alg:loop}
+\begin{algorithmic}[1]
+\Input $W^{0}$, $f=\mathbf{0}$
+\State $W\gets W^{0}$;\ $L\gets 0$;\ $F\gets\emptyset$ (frozen windows);\ $\mathcal{B}\gets\emptyset$ (blockers);\ $P\gets\textsc{Select}(C(W,f))$
+\Loop
+  \State $(W^{-},f^{-},L^{-},F^{-},P^{-})\gets(W,f,L,F,P)$ \Comment{incumbent, for undo}
+  \LineComment{1. widen the blockers found by the previous iteration}
+  \If{$\mathcal{B}\neq\emptyset$}
+    \State $W\gets\textsc{Widen}(W,\mathcal{B})$ \Comment{each blocked edge by up to 20 bp, within layout bounds}
+  \EndIf
+  \LineComment{2. refresh the candidates}
+  \State $C\gets C(W,f)$
+  \LineComment{3. select (full budget) when $C$ changed}
+  \If{$C$ changed since the last full selection}
+    \State $P\gets\textsc{Select}(C)$ \Comment{simulated annealing per pool, warm-started from $P^{-}$}
+  \EndIf
+  \LineComment{4. raise the floors, once the panel is clean (conflicts first)}
+  \If{$P$ clean}
+    \State $L\gets\max\bigl(L,\ \min_j q(P_j)\bigr)$
+    \State $F\gets F\cup\{j:\ \max_{p\in\mathrm{Pairs}(W_j)}q(p)\le L\}$;\ \ $f_j\gets\max_{p}q(p)$ for those $j$ \Comment{at their best}
+    \State $L\gets\textsc{Bisect}\bigl(L,\ \text{feasible}(\ell)=\textsc{Probe}(C(W,f^{(\ell)}))\text{ is clean}\bigr)$ \Comment{resolution $\delta$}
+    \State $f_j\gets\min\bigl(L,\ \max_p q(p)\bigr)$ for $j\notin F$
+  \EndIf
+  \LineComment{5. accept or undo: a widening must lower the conflicts or raise $L$}
+  \If{$\mathcal{B}\neq\emptyset$ \textbf{and not} $\bigl(\mathrm{conf}(P)<\mathrm{conf}(P^{-})\ \lor\ (\mathrm{conf}(P)=\mathrm{conf}(P^{-})\land L>L^{-})\bigr)$}
+    \State $(W,f,L,F,P)\gets(W^{-},f^{-},L^{-},F^{-},P^{-})$
+    \If{$P$ clean} \State $F\gets F\cup\mathcal{B}$ \Comment{widening did not lift them}
+    \Else \ \textbf{break} \Comment{repair failed}
+    \EndIf
+  \EndIf
+  \LineComment{6. find what blocks progress, for step 1 of the next iteration}
+  \If{$P$ not clean}
+    \State $\mathcal{B}\gets$ windows of the affected primers of $P$ \Comment{repair; budget $R$}
+  \ElsIf{$F=\{1,\dots,n\}$}
+    \State \textbf{break}
+  \ElsIf{the last step undid a widening}
+    \State $\mathcal{B}\gets\emptyset$ \Comment{re-raise $L$ over the remaining windows first}
+  \Else
+    \State $\hat P\gets\textsc{Probe}\bigl(C(W,f^{(L+\delta)})\bigr)$
+    \If{$\hat P$ clean} \State $L\gets L+\delta$;\ $P\gets\hat P$;\ $\mathcal{B}\gets\emptyset$
+    \Else
+      \State $\mathcal{B}\gets\{j\notin F:\ \hat P_j \text{ in a conflict}\}$
+      \If{$\mathcal{B}=\emptyset$} \State $F\gets\{1,\dots,n\}$;\ \textbf{break} \Comment{no active blocker}
+      \ElsIf{binding budget $B$ used} \State $F\gets F\cup\mathcal{B}$;\ $\mathcal{B}\gets\emptyset$
+      \EndIf
+    \EndIf
+  \EndIf
+\EndLoop
+\If{$C(W,f)$ changed since the last full selection}
+  \State $P\gets\textsc{Select}(C(W,f))$ \Comment{last iteration: full budget under the final floors}
+\EndIf
+\State \Return $P,(W,f)$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Subroutines.}
+$f^{(\ell)}$: floors $f_j=\min(\ell,\max_p q(p))$ for $j\notin F$, unchanged for $j\in F$.
+\textsc{Select}$(C)$: per pool, one pair per window by simulated annealing (400 restarts $\times$ 5000 proposals), maximizing lexicographically $(-\#\text{forbidden},\,-\#\text{affected},\,-\text{dimer load band},\,\min_j q,\,\mathrm{mean}_j q)$.
+\textsc{Probe}$(C)$: the same with a quarter of the restarts, stopping at the first clean panel (a feasibility test, not a proof of infeasibility).
+\textsc{Bisect}: largest feasible $\ell\in[L,\max_{j\notin F}\max_p q(p)]$ to resolution $\delta$.
+\textsc{Widen}: extends the PDRs of the blocked primers, regenerates and screens their candidates and appends them (old candidates keep their indices); a widening that breaks the layout (overlap, coverage, product length) is rejected.
+
+\end{document}

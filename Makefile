@@ -68,11 +68,14 @@ clean:
 # never part of `all` or of the dpro pipeline. Links every object except main.o.
 TOOLS_DIR := tools
 TOOL_OBJS := $(filter-out $(BUILD_DIR)/main.o,$(OBJS))
-TOOL_BINS := $(BIN_DIR)/dump-candidate-stats
+TOOL_BINS := $(BIN_DIR)/dump-candidate-stats $(BIN_DIR)/eval-binding
 
 tools: $(TOOL_BINS)
 
 $(BIN_DIR)/dump-candidate-stats: $(TOOLS_DIR)/dump_candidate_stats.cpp $(TOOL_OBJS) | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) $< $(TOOL_OBJS) $(P3_OBJS) -o $@ $(LDLIBS)
+
+$(BIN_DIR)/eval-binding: $(TOOLS_DIR)/eval_binding.cpp $(TOOL_OBJS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) $< $(TOOL_OBJS) $(P3_OBJS) -o $@ $(LDLIBS)
 
 .PHONY: all clean tools

@@ -155,6 +155,7 @@ struct Result {
 struct Args {
     std::string log_file;
     std::string console_mode = "auto";
+    std::string log_detail = "summary"; // summary | full
     bool separate_svgs = false;  // Keep per-figure SVGs instead of only <output>.svg
     // std::string mode;
 
@@ -227,9 +228,9 @@ struct Args {
     // Binding search after the dimer rounds (0 = off): binary-search the largest relative
     // binding floor tau with a clean panel, then widen the PDRs blocking tau + resolution;
     // this many widenings at most.
-    std::size_t pdr_expansion_binding_rounds = 0;
+    std::size_t pdr_expansion_binding_rounds = 3; // 0 = no binding search
     // Binary-search resolution of tau (stop when hi - lo <= this; also the blocking probe).
-    double pdr_expansion_binding_resolution = 0.05;
+    double pdr_expansion_binding_resolution = 0.02; // Floor bisection step (bound fraction).
     // Non-optimized benchmark panel instead of the design stages: "off" or "greedy"
     // (benchmark/naive_panel.py's greedy walk, Primer3's top pair at each step).
     std::string baseline = "off";
@@ -267,65 +268,23 @@ struct Args {
     // landscape analysis, internal tuning) are rejected unless this is set.
     bool experimental = false;
 
+    // Internal (not a CLI option): selection stops at the first clean panel.
+    // Set on the copies of args used for binding-search probes.
+    bool dimer_stop_when_clean = false;
+
     bool help = false;
     bool help_all = false;
 };
 
+// One target: its alignment, consensus template and current primer-design windows
+// (pdr_regions: left/right window starts per amplicon; pdr_region_lengths: explicit
+// window lengths, empty = args.len_PDR).
 struct SegmentContext {
     std::string name;
     std::vector<std::string> labels, sequences;
     std::string tmpl;
     std::vector<index_t> pdr_regions;
     std::vector<std::size_t> pdr_region_lengths;
-    std::vector<PrimerOutput> candidate_primers, filtered_primers;
-    std::vector<Result> off_target_hits;
-};
-
-struct PipelineContext {
-    Args args;
-    std::vector<SegmentContext> segments;
-
-    // flat members — stages use these directly, unchanged
-    std::string tmpl;
-    std::vector<std::string> labels, sequences;
-    std::vector<index_t> pdr_regions;
-    std::vector<PrimerOutput> candidate_primers, filtered_primers;
-    std::vector<Result> off_target_hits;
-
-    // global
-    std::vector<index_t> dimer_solution;
-    std::vector<std::size_t> pdr_region_lengths; // Optional per-window generation lengths.
-    std::vector<PrimerResult> solution_primers;
-
-    void load_segment(std::size_t i) {
-        current_seg_ = i;
-        auto& seg = segments[i];
-        tmpl = seg.tmpl;
-        labels = seg.labels;
-        sequences = seg.sequences;
-        pdr_regions = seg.pdr_regions;
-        pdr_region_lengths = seg.pdr_region_lengths;
-        candidate_primers = seg.candidate_primers;
-        filtered_primers = seg.filtered_primers;
-        off_target_hits = seg.off_target_hits;
-    }
-
-    void save_segment() {
-        auto& seg = segments[current_seg_];
-        seg.tmpl = tmpl;
-        seg.labels = labels;
-        seg.sequences = sequences;
-        seg.pdr_regions = pdr_regions;
-        seg.pdr_region_lengths = pdr_region_lengths;
-        seg.candidate_primers = candidate_primers;
-        seg.filtered_primers = filtered_primers;
-        seg.off_target_hits = off_target_hits;
-    }
-
-    std::size_t current_seg_id() const { return current_seg_; }
-
-private:
-    std::size_t current_seg_ = 0;
 };
 
 std::size_t read_fasta(const std::string& file_name, std::vector<std::string>& labels,

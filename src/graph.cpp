@@ -130,22 +130,27 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
         if (!nodes || !links || !meta) {
             throw std::runtime_error("Failed writing graph export: " + export_prefix);
         }
-        std::cout << "Exported unweighted K-partite graph before dimer scoring: " << export_prefix
-                  << ".{nodes,edges,meta}.tsv (" << real_nodes << " nodes, " << edges.size()
-                  << " edges)\n"
-                  << std::flush;
+        if (log_detail_full()) {
+            std::cout << "Exported unweighted K-partite graph before dimer scoring: "
+                      << export_prefix << ".{nodes,edges,meta}.tsv (" << real_nodes << " nodes, "
+                      << edges.size() << " edges)\n"
+                      << std::flush;
+        }
     }
 
     std::size_t total_edges = edges.size();
     const int TW = 14 + 4 + 10 + 6;
-    std::cout << "K = " << K << " N = " << N << " nodes = " << K * N << "\n"
-              << "required edges = " << total_edges << "\n\n"
-              << "Constructing KPartite Graph...\n"
-              << std::string(TW, '-') << "\n"
-              << std::right << std::setw(14) << "computed" << std::setw(4) << " / " << std::setw(10)
-              << "total" << std::setw(6) << "pct"
-              << "\n"
-              << std::string(TW, '-') << "\n";
+    if (log_detail_full()) {
+        std::cout << "K = " << K << " N = " << N << " nodes = " << K * N << "\n"
+                  << "required edges = " << total_edges << "\n\n"
+                  << "Constructing KPartite Graph...\n"
+                  << std::string(TW, '-') << "\n"
+                  << std::right << std::setw(14) << "computed" << std::setw(4) << " / "
+                  << std::setw(10) << "total" << std::setw(6) << "pct"
+                  << "\n"
+                  << std::string(TW, '-') << "\n";
+    }
+    const bool show_progress = log_detail_full();
 
     graph = new weight_t*[K * N];
     for (index_t i = 0; i < K * N; i++) {
@@ -202,7 +207,7 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
                     results[e] = Thal::compute_dimer_worst_dg(
                         primer_sequences[i], primer_sequences[j], dimer_min_c, dimer_max_c);
                     std::size_t c = count.fetch_add(1) + 1;
-                    if (c % step == 0) {
+                    if (show_progress && c % step == 0) {
                         int pct = (int)(100.0 * c / total_edges);
                         // lock for clean cout
                         static std::mutex mtx;
@@ -235,7 +240,8 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
     const auto cache_after = Thal::dimer_cache_stats();
     const auto reused = cache_after.reused - cache_before.reused;
     std::cout << "Dimer cache: reused " << reused << ", computed " << total_edges - reused << " of "
-              << total_edges << " interactions\n";
+              << total_edges << " interactions (" << K << " primer slots, up to " << N
+              << " candidates each)\n";
 
     // Replace the initial unweighted edge list only after every score exists.
     if (!export_prefix.empty()) {
@@ -276,8 +282,10 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
         if (!meta) {
             throw std::runtime_error("Failed updating graph metadata: " + export_prefix);
         }
-        std::cout << "Exported calculated dimer weights: " << export_prefix
-                  << ".edges.tsv (cal/mol)\n";
+        if (log_detail_full()) {
+            std::cout << "Exported calculated dimer weights: " << export_prefix
+                      << ".edges.tsv (cal/mol)\n";
+        }
     }
 
     // write results to graph (single threaded, no races)
@@ -319,8 +327,10 @@ KPartiteGraph::KPartiteGraph(const std::vector<PrimerOutput>& input, double dime
         }
     }
 
-    std::cout << std::string(TW, '-') << "\n"
-              << "Populated " << count << " edge weights.\n\n";
+    if (log_detail_full()) {
+        std::cout << std::string(TW, '-') << "\n"
+                  << "Populated " << count << " edge weights.\n\n";
+    }
 }
 
 KPartiteGraph::KPartiteGraph(index_t K, index_t N) {
@@ -1881,30 +1891,43 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
         }
     }
 
-    const int TW = 10 + 15 + 15 + 10 + 12;
-    std::cout << "\nSA Search  (K=" << K << ", N=" << N << ", objective="
-              << (cutoff_objective == CutoffObjective::PrimerBound ? "primer-fraction-bound"
-                  : cutoff_objective == CutoffObjective::Primers   ? "min-affected-primers"
-                  : cutoff_objective == CutoffObjective::Amplicons ? "min-affected-amplicons"
-                  : cutoff                                         ? "min-below-cutoff"
-                  : sum                                            ? "sum"
-                                                                   : "rank")
-              << (cutoff_objective == CutoffObjective::PrimerBound ? ", allowed_primers="
-                                                                   : ", allowed_bad=")
-              << allowed_bad << (cutoff ? ", cutoff_cal_per_mol=" : "");
-    if (cutoff) {
-        std::cout << *cutoff;
-    }
-    std::cout << ", restarts=" << restarts << ", max_iter=" << max_iter
-              << ", init_temp=" << init_temp << ", cooling=" << cooling << ")\n"
-              << std::string(TW, '-') << "\n"
-              << std::right << std::setw(10) << "restart" << std::setw(15) << "local_opt"
-              << std::setw(15) << "global_best" << std::setw(10) << "iter" << std::setw(12)
-              << "final_temp"
-              << "\n"
-              << std::string(TW, '-') << "\n";
+    // Feasibility mode: a clean panel (no forbidden pair, no affected primer) ends the search.
+    auto clean = [&](const Objective& value) {
+        return stop_when_clean && cutoff_objective == CutoffObjective::Primers &&
+               value[0] == 0 && value[1] == 0;
+    };
+    bool found_clean = clean(best_cost);
 
-    for (std::size_t r = 0; r < restarts; ++r) {
+    const int TW = 10 + 15 + 15 + 10 + 12;
+    if (log_detail_full()) {
+        std::cout << "\nSA Search  (K=" << K << ", N=" << N << ", objective="
+                  << (cutoff_objective == CutoffObjective::PrimerBound ? "primer-fraction-bound"
+                      : cutoff_objective == CutoffObjective::Primers   ? "min-affected-primers"
+                      : cutoff_objective == CutoffObjective::Amplicons ? "min-affected-amplicons"
+                      : cutoff                                         ? "min-below-cutoff"
+                      : sum                                            ? "sum"
+                                                                       : "rank")
+                  << (cutoff_objective == CutoffObjective::PrimerBound ? ", allowed_primers="
+                                                                       : ", allowed_bad=")
+                  << allowed_bad << (cutoff ? ", cutoff_cal_per_mol=" : "");
+        if (cutoff) {
+            std::cout << *cutoff;
+        }
+        std::cout << ", restarts=" << restarts << ", max_iter=" << max_iter
+                  << ", init_temp=" << init_temp << ", cooling=" << cooling << ")\n";
+    }
+    const bool show_restarts = log_detail_full();
+    std::size_t best_restart = 0, improvements = 0, restarts_run = 0;
+    if (show_restarts) {
+        std::cout << std::string(TW, '-') << "\n"
+                  << std::right << std::setw(10) << "restart" << std::setw(15) << "local_opt"
+                  << std::setw(15) << "global_best" << std::setw(10) << "iter" << std::setw(12)
+                  << "final_temp"
+                  << "\n"
+                  << std::string(TW, '-') << "\n";
+    }
+
+    for (std::size_t r = 0; r < restarts && !found_clean; ++r) {
         std::vector<index_t> solution(K);
         if (r < search_seeds.size()) {
             solution = search_seeds[r];
@@ -1931,7 +1954,7 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
         double temp = init_temp;
 
         std::size_t iter = 0;
-        for (; iter < max_iter; ++iter) {
+        for (; iter < max_iter && !clean(local_best_cost); ++iter) {
             // Pick random partition and random candidate node
             index_t p = random_between(0, K - 1);
             index_t n = random_between(0, valid_N[p] - 1);
@@ -2006,7 +2029,13 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
             out_threshold = best_cost[1];
             best_solution = local_best;
         }
-        if (improved || r % 100 == 0) {
+        found_clean = clean(best_cost);
+        ++restarts_run;
+        if (improved) {
+            best_restart = r;
+            ++improvements;
+        }
+        if (show_restarts && (improved || r % 100 == 0)) {
             std::cout << std::right << std::fixed << std::setprecision(4) << std::setw(10) << r
                       << std::setw(15) << local_best_cost[1] << std::setw(15) << out_threshold
                       << std::setw(10) << iter << std::setw(12) << std::scientific
@@ -2014,8 +2043,17 @@ std::vector<index_t> KPartiteGraph::bottleneck_search_sa(std::size_t restarts, s
         }
     }
 
-    std::cout << std::string(TW, '-') << "\n"
-              << (cutoff_objective == CutoffObjective::PrimerBound ? "Best primer bound: "
+    if (stop_when_clean) {
+        std::cout << "Feasibility search: " << (found_clean ? "clean panel found" : "no clean panel")
+                  << "\n";
+    }
+    last_search_stats = {restarts_run, best_restart, improvements};
+    if (!show_restarts) {
+        // Summary mode: the caller reports the result as a table.
+        return best_solution;
+    }
+    std::cout << std::string(TW, '-') << "\n";
+    std::cout << (cutoff_objective == CutoffObjective::PrimerBound ? "Best primer bound: "
                   : cutoff_objective != CutoffObjective::Pairs     ? "Best affected objective: "
                                                                    : "Best bottleneck: ")
               << std::fixed << std::setprecision(4) << out_threshold << "\n";

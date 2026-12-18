@@ -26,3 +26,20 @@ __pycache__/
 /results/
 benchmark/runs/
 benchmark/data/
+
+# Local leftovers / LaTeX build
+/_to_delete/
+*.log
+*.aux
+*.synctex.gz
+
+# Keep the wet-lab record (small files only)
+!/results/
+/results/*
+!/results/wetlab-v2/
+/results/wetlab-v2/**
+!/results/wetlab-v2/**/
+!/results/wetlab-v2/**/*.order.tsv
+!/results/wetlab-v2/**/provenance.txt
+!/results/wetlab-v2/**/*.bed
+!/results/wetlab-v2/**/*.summary*.tsv

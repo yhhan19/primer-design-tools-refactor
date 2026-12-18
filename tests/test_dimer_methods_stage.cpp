@@ -3,12 +3,14 @@
 std::string read(const std::string& p) { std::ifstream f(p); assert(f); return {std::istreambuf_iterator<char>(f), {}}; }
 int main(int argc, char** argv) {
     assert(argc==2);
-    PipelineContext ctx;
-    ctx.args.iter=5;
-    ctx.args.output_file=argv[1];
-    ctx.args.dimer_methods="sum,min-max,top-k-bound";
-    ctx.args.dimer_select="min-max";
-    ctx.args.dimer_bad_percent=20;
+    Args args;
+    std::vector<PrimerOutput> windows;
+    std::vector<PrimerResult> panel;
+    args.iter=5;
+    args.output_file=argv[1];
+    args.dimer_methods="sum,min-max,top-k-bound";
+    args.dimer_select="min-max";
+    args.dimer_bad_percent=20;
     for (int i=0;i<4;++i) {
         PrimerOutput p;
         p.left_oligos={{"ATGCGTACGATCGTACGATC",i*100,20,60,50}, {"GCTAGCATCGATGCTACGTA",i*100+1,20,60,50}};
@@ -23,24 +25,24 @@ int main(int argc, char** argv) {
             pair.msa.joint_coverage=double(n)/2;
             p.pairs.push_back(pair);
         }
-        ctx.filtered_primers.push_back(p);
+        windows.push_back(p);
     }
-    DimerStage stage;
-    stage.run(ctx);
-    assert(ctx.solution_primers.size()==4);
+    auto run = [&] { panel = select_panel(windows, args, args.output_file).panel; };
+    run();
+    assert(panel.size()==4);
     for (std::size_t i=0;i<4;++i) {
-        const auto& selected=ctx.solution_primers[i];
+        const auto& selected=panel[i];
         assert(selected.msa.sequence_count==3);
-        const auto& candidates=ctx.filtered_primers[i];
+        const auto& candidates=windows[i];
         assert(std::any_of(candidates.pairs.begin(),candidates.pairs.end(),
             [&](const PrimerResult& pair){return same_oligo(pair.left,selected.left) && same_oligo(pair.right,selected.right);}));
     }
     std::vector<std::string> saved;
     for (int pool=1;pool<=2;++pool) {
-        auto prefix=ctx.args.output_file+".pool"+std::to_string(pool);
+        auto prefix=args.output_file+".pool"+std::to_string(pool);
         std::vector<std::string> physical_primers;
         for (int i=pool-1;i<4;i+=2) {
-            const auto& candidates = ctx.filtered_primers[i];
+            const auto& candidates = windows[i];
             for (const auto& oligo : candidates.left_oligos)
                 physical_primers.push_back(oligo.seq);
             for (const auto& oligo : candidates.right_oligos)
@@ -67,67 +69,67 @@ int main(int argc, char** argv) {
         // The final panel must match the explicitly selected method.
         const auto chosen=read(prefix+".min-max.primers.tsv");
         for (int i=pool-1;i<4;i+=2) {
-            assert(chosen.find(ctx.solution_primers[i].left.seq)!=std::string::npos);
-            assert(chosen.find(ctx.solution_primers[i].right.seq)!=std::string::npos);
+            assert(chosen.find(panel[i].left.seq)!=std::string::npos);
+            assert(chosen.find(panel[i].right.seq)!=std::string::npos);
         }
     }
-    ctx.solution_primers.clear();
-    ctx.args.dimer_methods="top-k-bound,min-max,sum";
-    stage.run(ctx);
+    panel.clear();
+    args.dimer_methods="top-k-bound,min-max,sum";
+    run();
     std::size_t n=0;
     for(int pool=1;pool<=2;++pool) for(const auto& method : {"sum","min-max","top-k-bound"})
-        assert(saved[n++]==read(ctx.args.output_file+".pool"+std::to_string(pool)+"."+method+".primers.tsv"));
-    ctx.solution_primers.clear();
-    ctx.args.dimer_methods = "min-affected-amplicons";
-    ctx.args.dimer_select = "min-affected-amplicons";
-    ctx.args.dimer_dg_cutoff = -3000;
-    stage.run(ctx);
-    assert(ctx.solution_primers.size() == 4);
+        assert(saved[n++]==read(args.output_file+".pool"+std::to_string(pool)+"."+method+".primers.tsv"));
+    panel.clear();
+    args.dimer_methods = "min-affected-amplicons";
+    args.dimer_select = "min-affected-amplicons";
+    args.dimer_dg_cutoff = -3000;
+    run();
+    assert(panel.size() == 4);
     for (int pool = 1; pool <= 2; ++pool) {
-        const auto report = read(ctx.args.output_file + ".pool" + std::to_string(pool) + ".dimer-methods.tsv");
+        const auto report = read(args.output_file + ".pool" + std::to_string(pool) + ".dimer-methods.tsv");
         assert(report.find("affected_amplicons\tamplicons\taffected_amplicon_percent\tseverity_cal_per_mol") != std::string::npos);
         assert(report.find("min-affected-amplicons\t") != std::string::npos);
     }
-    ctx.solution_primers.clear();
-    ctx.args.dimer_methods = "min-affected-primers";
-    ctx.args.dimer_select = "min-affected-primers";
-    stage.run(ctx);
-    assert(ctx.solution_primers.size() == 4);
+    panel.clear();
+    args.dimer_methods = "min-affected-primers";
+    args.dimer_select = "min-affected-primers";
+    run();
+    assert(panel.size() == 4);
     for (int pool = 1; pool <= 2; ++pool) {
-        const auto report = read(ctx.args.output_file + ".pool" + std::to_string(pool) + ".dimer-methods.tsv");
+        const auto report = read(args.output_file + ".pool" + std::to_string(pool) + ".dimer-methods.tsv");
         assert(report.find("affected_primers\tprimers\taffected_primer_percent") != std::string::npos);
         assert(report.find("min-affected-primers\t") != std::string::npos);
     }
-    const auto previous_prefix = ctx.args.output_file;
-    ctx.args.output_file += "-landscape";
-    ctx.args.dimer_landscape_points = 10;
-    ctx.args.dimer_landscape_restarts = 3;
-    ctx.args.dimer_landscape_iterations = 5;
-    ctx.args.dimer_landscape_adaptive = true;
-    ctx.solution_primers.clear();
-    stage.run(ctx);
+    const auto previous_prefix = args.output_file;
+    args.output_file += "-landscape";
+    args.dimer_landscape_points = 10;
+    args.dimer_landscape_restarts = 3;
+    args.dimer_landscape_iterations = 5;
+    args.dimer_landscape_adaptive = true;
+    panel.clear();
+    run();
     for (int pool = 1; pool <= 2; ++pool) {
         const auto suffix = ".pool" + std::to_string(pool) + ".min-affected-primers.primers.tsv";
-        assert(read(previous_prefix + suffix) == read(ctx.args.output_file + suffix));
+        assert(read(previous_prefix + suffix) == read(args.output_file + suffix));
     }
-    ctx.args.dimer_start_prefix = previous_prefix;
-    ctx.args.output_file += "-refined";
-    ctx.args.dimer_landscape_points = 10;
-    ctx.solution_primers.clear();
-    stage.run(ctx);
+    args.dimer_start_prefix = previous_prefix;
+    args.output_file += "-refined";
+    args.dimer_landscape_points = 10;
+    panel.clear();
+    run();
     for (int pool = 1; pool <= 2; ++pool) {
-        const auto prefix = ctx.args.output_file + ".pool" + std::to_string(pool);
+        const auto prefix = args.output_file + ".pool" + std::to_string(pool);
         const auto landscape = read(prefix + ".landscape.tsv");
         assert(std::count(landscape.begin(), landscape.end(), '\n') >= 11);
         assert(read(prefix + ".landscape.svg").find("independently optimized") != std::string::npos);
         assert(!std::ifstream(prefix + ".refinement.tsv"));
     }
     // Candidate indices alone are insufficient: reject a changed sequence.
-    ctx.filtered_primers[0].left_oligos[0].seq = "AAAAAAAAAAAAAAAAAAAA";
-    ctx.filtered_primers[0].left_oligos[1].seq = "AAAAAAAAAAAAAAAAAAAA";
-    for (auto& pair : ctx.filtered_primers[0].pairs) pair.left.seq = "AAAAAAAAAAAAAAAAAAAA";
+    windows[0].left_oligos[0].seq = "AAAAAAAAAAAAAAAAAAAA";
+    windows[0].left_oligos[1].seq = "AAAAAAAAAAAAAAAAAAAA";
+    for (auto& pair : windows[0].pairs) pair.left.seq = "AAAAAAAAAAAAAAAAAAAA";
     bool rejected = false;
-    try { stage.run(ctx); } catch (const std::runtime_error&) { rejected = true; }
+    try { run(); } catch (const std::runtime_error&) { rejected = true; }
     assert(rejected);
-    std::cout << "PASS: dimer stage alternatives, landscape and validated resume\n";
+    std::cout << "PASS: select_panel alternatives, landscape and validated resume\n";
 }

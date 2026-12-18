@@ -1,4 +1,5 @@
 #include "risk_optimizer.hpp"
+#include "thermo.hpp"
 #include "pdr_layout.hpp"
 #include "thal.hpp"
 
@@ -174,6 +175,9 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
         Thal::init(std::string(PRIMER3_PATH) + "/src/primer3_config", args.mv, args.dv, args.dntp,
                    args.dna_conc, args.temp);
     }
+    // Hard 3' dimer rules: oligos whose self-dimer breaks them are never candidates.
+    configure_dimer_weight(args);
+    std::size_t self_forbidden = 0;
     std::unique_ptr<PrimerQualityEvaluator> quality_evaluator;
     if (experimental) {
         quality_evaluator = std::make_unique<PrimerQualityEvaluator>(sequences, args, binding);
@@ -211,6 +215,11 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
         p3_destroy_global_settings(pa);
         throw std::runtime_error("Primer3 returned null during PDR preprocessing");
     }
+    std::cout << "  Primer3 enumeration: "
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                               preprocessing_started)
+                     .count()
+              << " s\n";
 
     std::string error;
     if (retval->glob_err.data) {
@@ -249,6 +258,30 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
         right_ends_by_pdr.resize(num_pdrs);
     }
 
+    // Progress of per-oligo quality/binding profiling (the slow part with binding
+    // objectives): one line per 10% of oligos.
+    const std::size_t oligo_total =
+        std::size_t(std::max(0, retval->fwd.num_elem)) + std::size_t(std::max(0, retval->rev.num_elem));
+    std::size_t oligos_seen = 0, next_report = 1;
+    const auto profiling_started = std::chrono::steady_clock::now();
+    auto report_progress = [&]() {
+        ++oligos_seen;
+        if (!experimental || !oligo_total || oligos_seen * 10 < next_report * oligo_total) {
+            return;
+        }
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                             profiling_started)
+                                   .count();
+        // Format into a local stream: std::cout's precision is sticky and would leak
+        // into later tables.
+        std::ostringstream line;
+        line << "  Profiling candidate oligos: " << next_report * 10 << "% (" << oligos_seen << "/"
+             << oligo_total << "), " << std::fixed << std::setprecision(1) << elapsed << " s";
+        std::cout << line.str() << std::endl;
+        while (oligos_seen * 10 >= next_report * oligo_total) {
+            ++next_report;
+        }
+    };
     auto add_to_containing_pdrs =
         [&](std::vector<long long>& diff, std::vector<std::vector<std::size_t>>& endpoints,
             std::size_t endpoint, std::size_t primer_start, std::size_t primer_end, bool right) {
@@ -295,8 +328,14 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
             continue;
         }
         const std::size_t start = static_cast<std::size_t>(primer.start);
+        if (self_dimer_forbidden(tmpl.substr(start, primer.length))) {
+            ++self_forbidden;
+            report_progress();
+            continue;
+        }
         add_to_containing_pdrs(left_diff, left_starts_by_pdr, start, start, start + primer.length,
                                false);
+        report_progress();
     }
     for (int i = 0; i < retval->rev.num_elem; ++i) {
         const primer_rec& primer = retval->rev.oligo[i];
@@ -305,7 +344,13 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
         }
         const std::size_t start = static_cast<std::size_t>(primer.start - primer.length + 1);
         const auto end = start + primer.length;
+        if (self_dimer_forbidden(revcomp(tmpl.substr(start, primer.length)))) {
+            ++self_forbidden;
+            report_progress();
+            continue;
+        }
         add_to_containing_pdrs(right_diff, right_ends_by_pdr, end, start, end, true);
+        report_progress();
     }
 
     for (auto* by_pdr : {&left_starts_by_pdr, &right_ends_by_pdr}) {
@@ -363,6 +408,8 @@ void RiskOptimizer::build_primer3_candidate_counts(const std::vector<std::string
                   << average << " / " << maximum << "  | zero: " << zeros << "\n";
     };
 
+    std::cout << "Dropped " << self_forbidden
+              << " oligos with a 3' self-dimer that breaks the hard 3' rules\n";
     std::cout << "Primer3 accepted " << retval->fwd.num_elem << " left and " << retval->rev.num_elem
               << " right oligos across " << num_pdrs << " possible PDRs\n";
     print_stats("LEFT ", left_valid_results);

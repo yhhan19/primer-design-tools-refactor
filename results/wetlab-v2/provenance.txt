@@ -1,0 +1,24 @@
+date: 2026-12-16T23:23:13-05:00
+git: 6394450b491e6a936e0dc12403a1baaa04f6339a
+uncommitted changes:
+ M docs/cli-reference.md
+ M docs/workflow.md
+ ? primer3
+ M src/graph.cpp
+ M src/graph.hpp
+ M src/main.cpp
+ M src/panel_summary.cpp
+ M src/pdr_expansion.cpp
+ D src/pipeline.cpp
+ M src/pipeline.hpp
+ M src/risk_optimizer.cpp
+ M src/run_log.cpp
+ M src/run_log.hpp
+ M src/utility.hpp
+ M tests/test_amplicon_stage.cpp
+ M tests/test_binding_search_cli.py
+ M tests/test_dimer_methods_stage.cpp
+ M tests/test_pair_msa_pipeline.cpp
+ M tests/test_pdr_expansion_cli.py
+ M tests/test_run_logging.py
+binary: 5fcedf17f5877d715381c7be608550b2eb68ff19896743290985d2f534d293e1  /mnt/c/work/off-target-binding/primer-design-tools-refactor/bin/dpro
