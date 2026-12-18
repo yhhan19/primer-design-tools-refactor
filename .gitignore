@@ -45,3 +45,6 @@ benchmark/data/
 !/results/wetlab-v2/**/*.summary*.tsv
 /benchmark/
 /Claude outputs/
+/benchmark/
+/tools/wetlab/
+/results/
