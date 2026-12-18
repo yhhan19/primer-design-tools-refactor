@@ -43,3 +43,5 @@ benchmark/data/
 !/results/wetlab-v2/**/provenance.txt
 !/results/wetlab-v2/**/*.bed
 !/results/wetlab-v2/**/*.summary*.tsv
+/benchmark/
+/Claude outputs/

@@ -38,7 +38,7 @@ dna  = 200
 # enforces. pair-binding completes and also won every Zika seed (0.82-0.86 vs
 # 0.80-0.80 train joint coverage, k=0).
 pdr_objective = pair-binding       # site-variation | pair-binding | coverage
-# pair_max_mismatches = 2          # defaults; "Claude outputs/eval_panel.py"
+# pair_max_mismatches = 2          # defaults; primer-benchmark scripts/eval_panel.py
 # pair_max_3prime_mismatches = 0   # re-derives acceptance from these three
 # pair_3prime_window = 5
 
